@@ -6,6 +6,7 @@
 *.jpg
 *.jpeg
 data/
+!visual/data/
 
 # Notebook / Python artifacts
 .ipynb_checkpoints/

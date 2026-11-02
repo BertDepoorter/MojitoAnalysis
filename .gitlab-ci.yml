@@ -1,0 +1,12 @@
+# Publishes visual/ (static page + precomputed data/) to GitLab Pages. No build step: data/ is committed.
+pages:
+  stage: deploy
+  image: alpine:3
+  script:
+    - mkdir public
+    - cp -r visual/index.html visual/app.js visual/style.css visual/vendor visual/data public/
+  artifacts:
+    paths:
+      - public
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH

@@ -4,12 +4,11 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Mojito EMRI Explorer</title>
-<link rel="preconnect" href="https://fonts.googleapis.com">
-<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;500&family=Source+Serif+4:opsz,wght@8..60,500;8..60,600&display=swap">
-<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/KaTeX/0.16.9/katex.min.css">
-<script defer src="https://cdnjs.cloudflare.com/ajax/libs/KaTeX/0.16.9/katex.min.js"></script>
-<script defer src="https://cdnjs.cloudflare.com/ajax/libs/KaTeX/0.16.9/contrib/auto-render.min.js"></script>
-<script defer src="https://cdn.jsdelivr.net/npm/plotly.js-dist-min@2.35.2/plotly.min.js"></script>
+<link rel="stylesheet" href="vendor/fonts.css">
+<link rel="stylesheet" href="vendor/katex/katex.min.css">
+<script defer src="vendor/katex/katex.min.js"></script>
+<script defer src="vendor/katex/auto-render.min.js"></script>
+<script defer src="vendor/plotly.min.js"></script>
 <link rel="stylesheet" href="style.css">
 <script defer src="app.js"></script>
 </head>
@@ -42,7 +41,7 @@
 
   <section class="card" id="td" data-lazy="td">
     <div class="card-head"><h2>Time domain</h2>
-      <p>TDI 2.0 $X,Y,Z$ in fractional frequency, $d_c=c_2/\nu_0$. Min/max envelope; zoom to load samples from the brick.</p></div>
+      <p>TDI 2.0 $X,Y,Z$ in fractional frequency, $d_c=c_2/\nu_0$. Min/max envelope; zooming switches to finer precomputed levels (finest bin 320 s).</p></div>
     <div id="plot-td" class="plot" style="height:560px"></div>
   </section>
 
@@ -70,26 +69,19 @@
         <div id="plot-spec" class="plot" style="height:520px"></div>
       </div>
       <div class="side">
-        <h3>FEW trajectory</h3>
-        <div class="form" id="traj-form">
-          <label>$M\,[M_\odot]$</label><input type="number" id="f-M" step="any">
-          <label>$\mu\,[M_\odot]$</label><input type="number" id="f-mu" step="any">
-          <label>$a$</label><input type="number" id="f-a" step="any" min="0" max="0.999">
-          <label>$p_0$</label><input type="number" id="f-p0" step="any">
-          <label>$e_0$</label><input type="number" id="f-e0" step="any" min="0" max="0.9">
-          <label>$x_{I,0}$</label><select id="f-x0"><option value="1">+1</option><option value="-1">−1</option></select>
-          <label>$T$ [yr]</label><input type="number" id="f-T" step="any">
-        </div>
+        <h3>FEW tracks</h3>
+        <p class="caption" style="margin-top:0">Fundamental frequencies $f_\phi(t), f_r(t)$ from the FEW trajectory module, precomputed for the injection, the posterior median and 30 posterior draws. Harmonics are formed in the browser.</p>
         <div class="harms" id="harms"></div>
+        <label class="form" style="grid-template-columns:auto 1fr">custom $(m{:}n)$ <input type="text" id="h-custom" placeholder="e.g. 3:2, 1:-1"></label>
         <div class="btnrow">
-          <button class="primary" id="btn-track">Compute track</button>
-          <button class="secondary" id="btn-truth">Reset to truth</button>
-          <button class="secondary" id="btn-median" disabled>Posterior median</button>
-          <button class="secondary" id="btn-draw" disabled>Draw from posterior</button>
+          <button class="secondary" id="btn-truth">Injection</button>
+          <button class="secondary" id="btn-median">Posterior median</button>
+          <button class="secondary" id="btn-draw">Random draw</button>
+          <button class="secondary" id="btn-clear">Clear</button>
         </div>
         <div class="msg" id="traj-msg"></div>
         <ul class="tracklist" id="tracklist"></ul>
-        <p class="caption">Parameters are defined at the catalog reference time, 850.5 s before the first L1 sample; the earlier segment is dropped. SSB-frame frequencies, no LISA Doppler.</p>
+        <p class="caption">Parameters are defined at the catalog reference time, 850.5 s before the first L1 sample; the earlier segment is dropped. SSB-frame frequencies, no LISA Doppler. Posterior entries use the second half of the coldest chain, unthinned.</p>
       </div>
     </div>
   </section>

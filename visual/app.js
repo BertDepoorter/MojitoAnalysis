@@ -1,5 +1,5 @@
 'use strict';
-// Mojito EMRI explorer front end. Data products come from build.py (data/), live tracks and TD windows from serve.py.
+// Mojito EMRI explorer front end. Fully static: data/ comes from build.py + precompute.py; harmonics are formed client-side.
 
 const $ = s => document.querySelector(s);
 const css = n => getComputedStyle(document.documentElement).getPropertyValue(n).trim();
@@ -9,7 +9,7 @@ const PLAB = ['M/M<sub>⊙</sub>', 'μ/M<sub>⊙</sub>', 'a', 'p<sub>0</sub>', '
   'θ<sub>S</sub>', 'φ<sub>S</sub>', 'θ<sub>K</sub>', 'φ<sub>K</sub>', 'Φ<sub>φ,0</sub>', 'Φ<sub>r,0</sub>'];
 const TRACK_COLORS = ['#ffffff', '#ff8c69', '#f0a6ff', '#7fe3f0', '#ffe066', '#b4f08c'];
 const HARM_OPTS = ['2:0:0', '2:0:1', '2:0:-1', '2:0:2', '1:0:0', '3:0:0', '3:0:1'];
-const S = { k: null, P: null, loaded: {}, spec: null, tracks: [], chains: null, post: null };
+const S = { k: null, P: null, loaded: {}, spec: null, tracks: [], TR: null, tdl: null, chains: null, post: null };
 
 // ------------------------------------------------------------------ helpers
 const fmt = (v, d = 4) => v == null || !isFinite(v) ? '—'
@@ -39,12 +39,13 @@ const grade = (v, ok, warn, lowerBetter = true) => v == null ? 'na'
 // ------------------------------------------------------------------ init
 async function init() {
   const man = await getJSON('data/manifest.json').catch(() => []);
-  if (!man.length) { $('main').innerHTML = '<div class="placeholder">No data found. Run <code>python build.py</code> first.</div>'; return; }
+  if (!man.length) { $('main').innerHTML = '<div class="placeholder">No data found. Run <code>build.py</code> and <code>precompute.py</code> first.</div>'; return; }
   $('#chips').innerHTML = man.map(m =>
     `<button class="chip" data-k="${m.k}" aria-pressed="false"><b>Source ${m.k}</b><span>ρ ${m.SNR.toFixed(1)} · M ${(m.M / 1e5).toFixed(2)}e5</span></button>`).join('');
   $('#chips').onclick = e => { const b = e.target.closest('.chip'); if (b) select(+b.dataset.k); };
   $('#harms').innerHTML = HARM_OPTS.map((h, i) =>
     `<label><input type="checkbox" value="${h}" ${i < 2 ? 'checked' : ''}> ${h.replaceAll(':', '')}</label>`).join('');
+  $('#harms').onchange = $('#h-custom').onchange = () => drawSpec();
   setupTheme();
   setupSpecControls();
   setupChainControls();
@@ -70,14 +71,13 @@ function rerender() { const k = S.k; S.k = null; select(k); }
 
 async function select(k) {
   if (k === S.k) return;
-  S.k = k; S.loaded = {}; S.spec = null; S.chains = null; S.post = null; S.tracks = [];
+  S.k = k; S.loaded = {}; S.spec = null; S.chains = null; S.post = null; S.tracks = []; S.TR = null; S.tdl = null;
   history.replaceState(null, '', `#source=${k}`);
   document.querySelectorAll('.chip').forEach(b => b.setAttribute('aria-pressed', +b.dataset.k === k));
   const P = await getJSON(`data/source_${k}/params.json`);
   if (k !== S.k) return;
   S.P = P;
   renderParams();
-  fillTruth();
   document.querySelectorAll('[data-lazy]').forEach(el => {
     const r = el.getBoundingClientRect();
     if (r.top < innerHeight + 200 && r.bottom > -200) loadSection(el.dataset.lazy);
@@ -174,17 +174,33 @@ function drawTD(series, range) {
     .then(() => setTimeout(() => S.tdSilent = false, 50));
 }
 
+async function loadTDLevels(k) {
+  const [meta, buf] = await Promise.all([getJSON(`data/source_${k}/td_levels.json`),
+    fetch(`data/source_${k}/td_levels.bin`).then(r => r.arrayBuffer())]);
+  const all = new Float32Array(buf);
+  let off = 0;  // layout: level -> channel -> [min | max]
+  const levels = meta.levels.map(l => ({
+    ...l, w: l.m * meta.dt / DAY,
+    ch: ['X', 'Y', 'Z'].map(() => { const lo = all.subarray(off, off + l.n), hi = all.subarray(off + l.n, off + 2 * l.n); off += 2 * l.n; return { lo, hi }; }),
+  }));
+  return levels;  // coarse -> fine
+}
+
 async function onTDZoom(ev) {
   if (S.tdSilent) return;
-  if (ev['xaxis.autorange']) return drawTD(['X', 'Y', 'Z'].map(c => ({ c, t: S.td.t_days, min: S.td[c].min, max: S.td[c].max })), null);
+  const overview = () => drawTD(['X', 'Y', 'Z'].map(c => ({ c, t: S.td.t_days, min: S.td[c].min, max: S.td[c].max })), null);
+  if (ev['xaxis.autorange']) return overview();
   const r0 = ev['xaxis.range[0]'] ?? ev['xaxis.range']?.[0], r1 = ev['xaxis.range[1]'] ?? ev['xaxis.range']?.[1];
   if (r0 == null) return;
   const k = S.k;
-  const res = await Promise.all(['X', 'Y', 'Z'].map(c =>
-    getJSON(`api/td?k=${k}&ch=${c}&t0=${r0 * DAY}&t1=${r1 * DAY}`).then(d => ({ c, ...d }))));
+  S.tdl = S.tdl || loadTDLevels(k);
+  const levels = await S.tdl;
   if (k !== S.k) return;
-  drawTD(res.map(d => d.mode === 'raw' ? { c: d.c, t: d.t.map(t => t / DAY), y: d.y }
-    : { c: d.c, t: d.t.map(t => t / DAY), min: d.min, max: d.max }), [r0, r1]);
+  const lev = levels.find(l => (r1 - r0) / l.w >= 600) || levels[levels.length - 1];  // coarsest level with >= 600 bins in view
+  const i0 = Math.max(0, Math.floor(r0 / lev.w)), i1 = Math.min(lev.n, Math.ceil(r1 / lev.w));
+  if (i1 - i0 < 2) return;
+  const t = Array.from({ length: i1 - i0 }, (_, i) => (i0 + i + 0.5) * lev.w);
+  drawTD(['X', 'Y', 'Z'].map((c, i) => ({ c, t, min: lev.ch[i].lo.subarray(i0, i1), max: lev.ch[i].hi.subarray(i0, i1) })), [r0, r1]);
 }
 
 // ------------------------------------------------------------------ frequency domain
@@ -216,9 +232,9 @@ async function loadSpec(k) {
   S.spec = { meta, all, nf, nt, mx, mn };
   for (const id of ['#spec-zmin', '#spec-zmax']) { $(id).min = Math.floor(mn); $(id).max = Math.ceil(mx); }
   $('#spec-zmin').value = mx - 8; $('#spec-zmax').value = mx;
-  const tt = await getJSON(`data/source_${k}/track_true.json`);
+  S.TR = (await getJSON(`data/source_${k}/tracks.json`)).entries;
   if (k !== S.k) return;
-  S.tracks = [{ label: 'injection', data: tt, color: TRACK_COLORS[0] }];
+  S.tracks = [{ label: 'injection', data: S.TR[0], color: TRACK_COLORS[0] }];
   drawSpec();
 }
 
@@ -238,11 +254,14 @@ function drawSpec() {
     colorbar: { title: { text: 'log<sub>10</sub> P [Hz<sup>-1</sup>]', side: 'right' }, thickness: 12 },
     hovertemplate: 't=%{x:.1f} d<br>f=%{y:.3e} Hz<br>log₁₀P=%{z:.2f}<extra></extra>',
   }];
+  const harms = harmonics();
   S.tracks.forEach(T => {
-    Object.entries(T.data.tracks).forEach(([h, f]) => {
+    const d = T.data;
+    harms.forEach(([m, kk, n]) => {
+      const h = `${m}${kk}${n}`;
       traces.push({
-        type: 'scatter', mode: 'lines', x: T.data.t_data.map(t => t / DAY), y: f, name: `${T.label} · ${h}`,
-        line: { color: T.color, width: 1.5, dash: h.endsWith('00') ? 'solid' : h.endsWith('01') ? 'dash' : 'dot' },
+        type: 'scatter', mode: 'lines', x: d.t_data.map(t => t / DAY), y: d.f_phi.map((fp, i) => Math.abs(m * fp + n * d.f_r[i])),
+        name: `${T.label} · ${h}`, line: { color: T.color, width: 1.5, dash: n === 0 ? 'solid' : n === 1 ? 'dash' : 'dot' },
         hovertemplate: `${T.label} f<sub>${h}</sub>=%{y:.4e} Hz<extra></extra>`,
       });
     });
@@ -255,49 +274,36 @@ function drawSpec() {
   renderTrackList();
 }
 
+function harmonics() {
+  const out = [...document.querySelectorAll('#harms input:checked')].map(i => i.value.split(':').map(Number));
+  for (const [, m, k, n] of ($('#h-custom').value.matchAll(/(-?\d+):(-?\d+)(?::(-?\d+))?/g))) {
+    const hh = k === undefined ? [+m, 0, +n] : [+m, +k, +n];  // "m:n" or "m:k:n"
+    if (!out.some(o => o.join() === hh.join())) out.push(hh);
+  }
+  return out;
+}
+
 function setupSpecControls() {
   const redraw = debounce(drawSpec, 60);
   ['#spec-ch', '#spec-cmap', '#spec-zmin', '#spec-zmax'].forEach(id => $(id).addEventListener('input', redraw));
-  $('#btn-track').onclick = () => computeTrack();
-  $('#btn-truth').onclick = fillTruth;
-  $('#btn-median').onclick = () => { if (S.post) fillForm(S.post.median); };
-  $('#btn-draw').onclick = () => {
-    if (!S.post) return;
-    const s = S.post.samples, i = Math.floor(Math.random() * s.length);
-    fillForm(s[i]); computeTrack(`draw #${i}`);
+  const add = (e, label) => {
+    if (!S.TR || !e) return;
+    const used = new Set(S.tracks.map(t => t.color));
+    const color = TRACK_COLORS.find(c => !used.has(c)) || TRACK_COLORS[S.tracks.length % TRACK_COLORS.length];
+    S.tracks.push({ label: label || e.label, data: e, color });
+    setMsg(`T_plunge = ${fmt(e.t_plunge / YR)} yr from t_ref · e_final = ${fmt(e.e_final)}` + (e.plunged ? '' : ' (no plunge within T)'));
+    drawSpec();
   };
+  $('#btn-truth').onclick = () => add(S.TR?.[0]);
+  $('#btn-median').onclick = () => add(S.TR?.find(e => e.kind === 'median'));
+  $('#btn-draw').onclick = () => { const d = S.TR?.filter(e => e.kind === 'draw'); if (d?.length) add(d[Math.floor(Math.random() * d.length)]); };
+  $('#btn-clear').onclick = () => { S.tracks = []; setMsg(''); drawSpec(); };
 }
 
-function fillTruth() {
-  const c = S.P.catalog;
-  fillForm([c.PrimaryMassSSBFrame, c.SecondaryMassSSBFrame, c.PrimarySpinParameter, c.SemiLatusRectum, c.Eccentricity]);
-  $('#f-x0').value = Math.round(Math.cos(c.InclinationAngle)) > 0 ? '1' : '-1';
-  $('#f-T').value = (S.P.meta.T_obs / YR).toFixed(4);
-}
-function fillForm(v) { ['M', 'mu', 'a', 'p0', 'e0'].forEach((n, i) => $('#f-' + n).value = +(+v[i]).toPrecision(8)); }
-
-async function computeTrack(label) {
-  const q = new URLSearchParams();
-  ['M', 'mu', 'a', 'p0', 'e0', 'x0', 'T'].forEach(n => q.set(n, $('#f-' + n).value));
-  const harm = [...document.querySelectorAll('#harms input:checked')].map(i => i.value);
-  if (!harm.length) return setMsg('select at least one harmonic', true);
-  q.set('harm', harm.join(','));
-  setMsg('computing trajectory…');
-  const t0 = performance.now();
-  const r = await fetch('api/trajectory?' + q);
-  const d = await r.json();
-  if (!r.ok) return setMsg(d.error || 'error', true);
-  const used = new Set(S.tracks.map(t => t.color));
-  const color = TRACK_COLORS.find(c => !used.has(c)) || TRACK_COLORS[S.tracks.length % TRACK_COLORS.length];
-  S.tracks.push({ label: label || `track ${S.tracks.length}`, data: d, color });
-  setMsg(`T_plunge = ${fmt(d.t_plunge / YR)} yr from t_ref · e_final = ${fmt(d.e_final)} · ${(performance.now() - t0).toFixed(0)} ms`
-    + (d.plunged ? '' : ' (no plunge within T)'));
-  drawSpec();
-}
 function setMsg(t, err = false) { const m = $('#traj-msg'); m.textContent = t; m.className = 'msg' + (err ? ' err' : ''); }
 function renderTrackList() {
   $('#tracklist').innerHTML = S.tracks.map((t, i) =>
-    `<li><span class="sw" style="background:${t.color}"></span>${t.label}<span class="mono muted">${Object.keys(t.data.tracks).join(' ')}</span>${i ? `<button data-i="${i}" title="remove">✕</button>` : ''}</li>`).join('');
+    `<li><span class="sw" style="background:${t.color}"></span>${t.label}<span class="mono muted">${harmonics().map(h => h.join('')).join(' ')}</span><button data-i="${i}" title="remove">✕</button></li>`).join('');
   $('#tracklist').onclick = e => { const b = e.target.closest('button'); if (b) { S.tracks.splice(+b.dataset.i, 1); drawSpec(); } };
 }
 
@@ -319,7 +325,6 @@ async function loadChains(k) {
   $('#c-px').value = 0; $('#c-py').value = 1;
   $('#c-nw').max = N_w;
   $('#c-burn').max = Math.max(0, N_it - 50); $('#c-burn').value = Math.floor(N_it / 2);
-  ['#btn-median', '#btn-draw'].forEach(id => $(id).disabled = false);
   updateChains();
 }
 
