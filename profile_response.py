@@ -98,8 +98,8 @@ def icrs_to_ecliptic(ra, dec):
 
 def mojito_params(source_index):
     p = get_source_params("emri", source_id=source_index,
-                          username=os.getenv("LISA_CONSORTIUM_KEY"),
-                          token=os.getenv("LISA_CONSORTIUM_NAME"))
+                          username=os.getenv("LISA_CONSORTIUM_NAME"),
+                          token=os.getenv("LISA_CONSORTIUM_KEY"))
     lam, beta = icrs_to_ecliptic(p["RightAscension"], p["Declination"])
     return [
         p["PrimaryMassSSBFrame"], p["SecondaryMassSSBFrame"], p["PrimarySpinParameter"],
