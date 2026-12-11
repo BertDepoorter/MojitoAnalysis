@@ -6,6 +6,7 @@ This is also a test for the FEW review.
 # The GPU backend has to be selected before importing anything built on
 # gpubackendtools (few, lisatools, fastlisaresponse).
 import os
+from xml.parsers.expat import model
 os.environ["GPUBACKENDTOOLS_FORCE_BACKEND"] = "cuda12x"
 
 import argparse
@@ -22,7 +23,8 @@ from scipy.interpolate import CubicSpline
 from fastlisaresponse import ResponseWrapper
 from fastlisaresponse.tdiconfig import TDIConfig
 from fastlisaresponse.utils.parallelbase import ParallelModuleBase
-from few.waveform import GenerateEMRIWaveform
+from few.waveform import GSFEccentricWaveform
+
 from lisatools.detector import Orbits
 from lisaconstants import ASTRONOMICAL_YEAR
 from lisaorbits import OEMOrbits
@@ -75,6 +77,8 @@ if args.cluster == 'vsc':
     scratch = '/scratch/leuven/367/vsc36785/MojitoLight/SIM_data/brickmarket/mojito_light_v1_0_0/data/EMRI/L1_0p4Hz'
 elif args.cluster == 'puhti':
     scratch = '/scratch/project_2004833/common_data/mojito/brickmarket/mojito_v1_0_0/data/EMRI/L1_0p4Hz'
+elif args.cluster == 'roihu':
+    scratch = '/scratch/project_2004833/common_data/mojito/brickmarket/mojito_v1_0_0/data/EMRI/L1_0p4Hz'
 
 # Use * as a wildcard for the parts that change
 pattern = os.path.join(scratch, f'EMRI_731d_2.5s_L1_source{source_index}_*.h5')
@@ -109,26 +113,9 @@ t0_l1 = tdi_time_sampling.t0
 t0_l0 = t0_l1 - 1000*dt
 t_init = t0_l0 - 550
 
-# waveform
-# Set up correct arguments
-sum_kwargs = {
-    "pad_output": True,
-}
-
-inspiral_kwargs = {
-    "DENSE_STEPPING": 0,  # sparsely sampled trajectory
-    "max_init_len": int(1e8),  
-}
-
-amplitude_kwargs = {
-    # "max_init_len": int(1e8),  # all of the trajectories will be well under len = 1000
-    # "use_gpu": True,
-    # "file_dir":"/data/leuven/367/vsc36785/LISA/FastEMRIWaveforms/data"
-}
-
-waveform_kwargs = {
-    'mode_selection_threshold': 0.0
-}
+inspiral_kwargs = {}
+amplitude_kwargs = {}
+sum_kwargs = {}
 
 class EMRIWave_base(ParallelModuleBase):
     def __init__(self, force_backend=None, 
@@ -152,14 +139,16 @@ class EMRIWave_base(ParallelModuleBase):
         
         # Initialize waveform generator
 
-        self.waveform_gen = GenerateEMRIWaveform(
-                "FastKerrEccentricEquatorialFlux",
-                return_list=False,    # returns hp - i*hx as a complex cupy array
-                inspiral_kwargs=inspiral_kwargs,
-                sum_kwargs=sum_kwargs,
-                amplitude_kwargs=amplitude_kwargs,
-                frame="detector"
-            )
+        self.waveform_gen = GSFEccentricWaveform()
+        
+            # GenerateEMRIWaveform(
+            #     "FastKerrEccentricEquatorialFlux",
+            #     return_list=False,    # returns hp - i*hx as a complex cupy array
+            #     inspiral_kwargs=inspiral_kwargs,
+            #     sum_kwargs=sum_kwargs,
+            #     amplitude_kwargs=amplitude_kwargs,
+            #     frame="detector"
+            # )
         self.t_init = t_init
         self.t0_orbits = t0_orbits
     
@@ -171,12 +160,34 @@ class EMRIWave_base(ParallelModuleBase):
         '''
         Call FEW waveform model and return the strain as h_+ - ih_x
         '''
-        # define correct time grid for waveform generation.
-        waveform_kwargs['T'] = T
-        waveform_kwargs['dt'] = dt
-        waveform_kwargs['mode_selection_threshold'] = self.mode_threshold
-        strain = self.waveform_gen(*params, **waveform_kwargs)
+        # # define correct time grid for waveform generation.
+        # waveform_kwargs['T'] = T
+        # waveform_kwargs['dt'] = dt
+        # waveform_kwargs['mode_selection_threshold'] = self.mode_threshold
+        # strain = self.waveform_gen(*params, **waveform_kwargs)
 
+
+        generator = model(
+                dict(
+                    m1=params[0], 
+                    m2=params[1], 
+                    chi1=params[2], 
+                    p=params[3], 
+                    e=params[4], 
+                    x=params[5], 
+                    distance=params[6], 
+                    qS=params[7],
+                    phiS=params[8],
+                    qK=params[9],
+                    phiK=params[10],
+                    Phi_phi0=params[11],
+                    Phi_theta0=params[12],
+                    Phi_r0=params[13],),
+                trajectory_kwargs=dict(duration=T*YRSID_SI),  # seconds, replaces T (years)
+                wavefrom_kwargs=dict(mode_selection_threshold=self.mode_threshold)
+            )
+        
+        strain = generator.get_polarisations(dt=dt)
         return strain
     
 # get t0_orbits as done in Mojito simulation
