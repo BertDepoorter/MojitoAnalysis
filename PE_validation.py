@@ -6,13 +6,15 @@ This is also a test for the FEW review.
 # The GPU backend has to be selected before importing anything built on
 # gpubackendtools (few, lisatools, fastlisaresponse).
 import os
-from xml.parsers.expat import model
 os.environ["GPUBACKENDTOOLS_FORCE_BACKEND"] = "cuda12x"
 
 import argparse
 import glob
 import logging
+import time
 import warnings
+
+_t_start = time.time()  # wall-clock budget is measured from process start (includes setup)
 
 import h5py
 import numpy as np
@@ -20,15 +22,28 @@ import cupy as cp
 from scipy.signal.windows import tukey
 from scipy.interpolate import CubicSpline
 
-from fastlisaresponse import ResponseWrapper
-from fastlisaresponse.tdiconfig import TDIConfig
-from fastlisaresponse.utils.parallelbase import ParallelModuleBase
+# fastlisaresponse was absorbed into lisatools (l2d-dev) as lisatools.response; the stand-alone
+# package is not installed in the lisatools containers. Fall back to it for older environments.
+try:
+    from lisatools.response import ResponseWrapper, TDIConfig
+    from lisatools.response import FastLISAResponseParallelModule as ParallelModuleBase
+    _BACKEND_PREFIX = "lisatools_"
+except ImportError:
+    from fastlisaresponse import ResponseWrapper
+    from fastlisaresponse.tdiconfig import TDIConfig
+    from fastlisaresponse.utils.parallelbase import ParallelModuleBase
+    _BACKEND_PREFIX = "fastlisaresponse_"
 from few.waveform import GSFEccentricWaveform
 
 from lisatools.detector import Orbits
 from lisaconstants import ASTRONOMICAL_YEAR
 from lisaorbits import OEMOrbits
-from dotenv import load_dotenv
+
+try:
+    from dotenv import load_dotenv
+except ImportError:  # credentials can also come straight from the environment
+    def load_dotenv(*_args, **_kwargs):
+        return False
 
 # Import features from eryn
 from eryn.ensemble import EnsembleSampler
@@ -47,8 +62,10 @@ warnings.filterwarnings("ignore")
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
-# Load variables from the .env file
-load_dotenv()
+REPO_ROOT = os.path.dirname(os.path.abspath(__file__))
+
+# Load variables from the .env file (repo root, independent of the working directory)
+load_dotenv(os.path.join(REPO_ROOT, ".env"))
 my_password = os.getenv("LISA_CONSORTIUM_KEY")
 my_username = os.getenv("LISA_CONSORTIUM_NAME")
 
@@ -57,28 +74,54 @@ parser = argparse.ArgumentParser()
 parser.add_argument("--source", type=int, help = "WHich source to sample", default=0)
 parser.add_argument("--cluster", type=str, help = "Which cluster are you using", default='vsc')
 parser.add_argument("--sampling_cadence", type=float, help = "which sampling cadence to use for sampling", default=2.5)
+parser.add_argument("--chain", type=int, default=0,
+                    help="Index of this independent chain (one per GPU); sets output file name and seed")
+parser.add_argument("--nwalkers", type=int, default=40, help="Number of walkers of this chain")
+parser.add_argument("--iterations", type=int, default=20000, help="Maximum number of sampler steps")
+parser.add_argument("--max_runtime_hours", type=float, default=None,
+                    help="Stop sampling cleanly once this wall-clock time (since process start) is exceeded")
+parser.add_argument("--output_dir", type=str, default=None,
+                    help="Directory for the sampler HDF5 file (default: <repo>/output/source_<i>)")
+parser.add_argument("--orbit_file", type=str,
+                    default=os.path.join(REPO_ROOT, "esa-trailing-orbits-mojito_validation_test_2.h5"))
+parser.add_argument("--data_dir", type=str, default=None, help="Override the EMRI L1 data directory")
+parser.add_argument("--noise_file", type=str, default=None, help="Override the noise L1 file")
+parser.add_argument("--catalog_cache", type=str, default=None,
+                    help="Cache directory of the Mojito catalogue (pre-fetch it on the login node)")
+parser.add_argument("--seed", type=int, default=None, help="RNG seed (default: derived from source and chain)")
+parser.add_argument("--reset", action="store_true", help="Delete an existing sampler file and start over")
 args = parser.parse_args()
 source_index = args.source
 
+seed = args.seed if args.seed is not None else 1000 * source_index + args.chain
+np.random.seed(seed)
+
 import few
 import lisatools
-import fastlisaresponse
 import gpubackendtools
 logger.info(f''' Package versions:
 few:              {few.__version__}
 lisatools:        {lisatools.__version__}
-fastlisaresponse: {fastlisaresponse.__version__}
 gpubackendtools:  {gpubackendtools.__version__}
 ''')
+logger.info(f"source={source_index} chain={args.chain} nwalkers={args.nwalkers} seed={seed} "
+            f"CUDA_VISIBLE_DEVICES={os.environ.get('CUDA_VISIBLE_DEVICES')}")
 
 # fetch correct dataset
 # change this to dataset location
 if args.cluster == 'vsc':
-    scratch = '/scratch/leuven/367/vsc36785/MojitoLight/SIM_data/brickmarket/mojito_light_v1_0_0/data/EMRI/L1_0p4Hz'
+    mojito_data = '/scratch/leuven/367/vsc36785/MojitoLight/SIM_data/brickmarket/mojito_light_v1_0_0/data'
+    scratch = f'{mojito_data}/EMRI/L1_0p4Hz'
 elif args.cluster == 'puhti':
-    scratch = '/scratch/project_2004833/common_data/mojito/brickmarket/mojito_v1_0_0/data/EMRI/L1_0p4Hz'
+    mojito_data = '/scratch/project_2004833/common_data/mojito/brickmarket/mojito_v1_0_0/data'
+    scratch = f'{mojito_data}/EMRI/L1_0p4Hz'
 elif args.cluster == 'roihu':
-    scratch = '/scratch/project_2004833/common_data/mojito/brickmarket/mojito_v1_0_0/data/EMRI/L1_0p4Hz'
+    mojito_data = '/scratch/project_2004833/common_data/mojito/brickmarket/mojito_light_v1_0_0/data'
+    scratch = f'{mojito_data}/EMRI/L1_0p4Hz'
+else:
+    raise ValueError(f"Unknown cluster {args.cluster!r}")
+if args.data_dir is not None:
+    scratch = args.data_dir
 
 # Use * as a wildcard for the parts that change
 pattern = os.path.join(scratch, f'EMRI_731d_2.5s_L1_source{source_index}_*.h5')
@@ -86,12 +129,13 @@ files = glob.glob(pattern)
 output = f'{os.getcwd()}/output'
 if files:
     # If multiple versions, sort on stimestamps
-    L1_file_path = sorted(files)[-1] 
+    L1_file_path = sorted(files)[-1]
     print(f"Selected: {L1_file_path}")
 else:
-    print("No file found for that source index.")
- 
-with MojitoL1File(L1_file_path) as f:
+    raise FileNotFoundError(f"No file found for source {source_index}: {pattern}")
+
+# The Mojito data are opened read-only (also enforced by the read-only bind mount on Roihu).
+with MojitoL1File(L1_file_path, mode="r") as f:
     tdi_time_sampling = f.tdis.time_sampling
     tdi_dt = tdi_time_sampling.dt
     
@@ -154,7 +198,7 @@ class EMRIWave_base(ParallelModuleBase):
     
     @classmethod
     def supported_backends(cls):
-        return ["fastlisaresponse_" + _tmp for _tmp in cls.GPU_RECOMMENDED()]
+        return [_BACKEND_PREFIX + _tmp for _tmp in cls.GPU_RECOMMENDED()]
 
     def __call__(self, *params, T=2, dt=5):
         '''
@@ -167,7 +211,7 @@ class EMRIWave_base(ParallelModuleBase):
         # strain = self.waveform_gen(*params, **waveform_kwargs)
 
 
-        generator = model(
+        generator = self.waveform_gen(
                 dict(
                     m1=params[0], 
                     m2=params[1], 
@@ -176,19 +220,24 @@ class EMRIWave_base(ParallelModuleBase):
                     e=params[4], 
                     x=params[5], 
                     distance=params[6], 
-                    qS=params[7],
-                    phiS=params[8],
-                    qK=params[9],
-                    phiK=params[10],
-                    Phi_phi0=params[11],
-                    Phi_theta0=params[12],
-                    Phi_r0=params[13],),
+                    # params[7] is the ecliptic polar angle qS (the response wrapper is set up with
+                    # is_ecliptic_latitude=False); FEW v3 wants the latitude delta = pi/2 - qS
+                    delta=np.pi / 2 - params[7],
+                    alpha=params[8],
+                    thetazS=params[9],
+                    phizS=params[10],
+                    Phi_phi=params[11],
+                    Phi_theta=params[12],
+                    Phi_r=params[13],),
                 trajectory_kwargs=dict(duration=T*YRSID_SI),  # seconds, replaces T (years)
-                wavefrom_kwargs=dict(mode_selection_threshold=self.mode_threshold)
+                # FEW v3: the mode selection threshold is an option of the mode selector
+                amplitude_kwargs=dict(mode_selector_kwargs=dict(mode_selection_threshold=self.mode_threshold))
             )
         
         strain = generator.get_polarisations(dt=dt)
-        return strain
+
+        # account for the polarization flip in the new version of FEW
+        return -strain
     
 # get t0_orbits as done in Mojito simulation
 orbits = OEMOrbits.from_included(oemorbits)
@@ -225,7 +274,8 @@ emri_waveform = EMRIWave_base(use_gpu=use_gpu,
 check_memory()
 
 # Get source parameters for mbhb brick, source ID 12
-params = get_source_params("emri", source_id=source_index, username=my_password, token=my_username)
+params = get_source_params("emri", source_id=source_index, cache_dir=args.catalog_cache,
+                           username=my_password, token=my_username)
 for key in params.keys():
     logger.info(f'{key} = %d', params[key])
     
@@ -270,9 +320,8 @@ params_mojito = [
 
 # response
 logger.info('Setting up orbits object')
-home_folder = '/data/leuven/367/vsc36785/LISA/Mojito_analysis'
-# LISA/Mojito_analysis/esa-trailing-orbits-mojito_validation_test_2.h5
-orbit_file= f'{home_folder}/esa-trailing-orbits-mojito_validation_test_2.h5'
+home_folder = REPO_ROOT
+orbit_file = args.orbit_file
 force_backend = 'cuda12x'
 esa = Orbits(filename=orbit_file, 
             use_gpu=use_gpu, 
@@ -370,6 +419,15 @@ if args.cluster == 'vsc':
     noise_file = '/scratch/leuven/367/vsc36785/MojitoLight/SIM_data/brickmarket/mojito_light_v1_0_0/data/NOISE/L1/NOISE_731d_2.5s_L1_source0_0_20251206T220508924302Z.h5'
 elif args.cluster == 'puhti': 
     noise_file = f"/scratch/project_2004833/common_data/mojito/brickmarket/mojito_v1_0_0/data/INSTRUMENT/L1_0p4Hz/NOISE_731d_2.5s_L1_source0_0_20251206T220508924302Z.h5"
+elif args.cluster == 'roihu':
+    # the noise brick sits next to the EMRI brick; its subfolder name differs between releases
+    noise_candidates = sorted(glob.glob(f"{mojito_data}/*/*/NOISE_731d_2.5s_L1_source0_*.h5"))
+    if not noise_candidates:
+        raise FileNotFoundError(f"No NOISE_731d_2.5s_L1_source0_*.h5 under {mojito_data}/*/*/")
+    noise_file = noise_candidates[-1]
+if args.noise_file is not None:
+    noise_file = args.noise_file
+logger.info(f"Noise file: {noise_file}")
 
 with h5py.File(noise_file, "r") as f:
     xyz_noise_estimate = np.mean(f['noise_estimates/XYZ'][:], axis=0) / CENTRAL_FREQ**2
@@ -546,12 +604,12 @@ logging.info(f"SNR of residual: {SNR_residual:.2f}")
 logging.info(f"Mismatch between template and data: {mismatch:.2e}")
 
 logging.info("Starting PE run: setting up parameters")
-iterations = 20000  # The number of steps to run of each walker
+iterations = args.iterations  # The number of steps to run of each walker
 burnin = 0 # I always set burnin when I analyse my samples
 d = 0.1
-nwalkers = 40
+nwalkers = args.nwalkers
 ntemps = 1        
-Reset_Backend = False
+Reset_Backend = args.reset
 tempering_kwargs=dict(ntemps=ntemps)  # Sampler requires the number of temperatures as a dictionary
 
 logger.info(f"PE run settings: ")
@@ -649,20 +707,22 @@ del xyz_residual_windowed_fft
 del xyz_template_fft
     
 logger.info("Setting up backend  and sampler...")
-data_dir = f'{home_folder}/output/source_{source_index}' 
-fp = f"{data_dir}/PE_run_source_{source_index}.h5"
+data_dir = args.output_dir or f'{home_folder}/output/source_{source_index}'
+os.makedirs(data_dir, exist_ok=True)
+# one file per chain, so that the chains running on the different GPUs never share a file
+fp = f"{data_dir}/PE_run_source_{source_index}_chain{args.chain}.h5"
 
 logger.info(f"Backend set up at {fp}")
-print(home_folder)
-if Reset_Backend:
-    if os.path.exists(fp):
-        os.remove(fp) # Manually get rid of backend
-    backend = HDFBackend(fp) # Set up new backend
-    
-else:
-    # if restarting run, fetch last samples as starting points
-    backend = HDFBackend(fp)
-    start = backend.get_last_sample() # Start from last sample
+if Reset_Backend and os.path.exists(fp):
+    os.remove(fp) # Manually get rid of backend
+backend = HDFBackend(fp)
+if backend.initialized and backend.iteration > 0:
+    # restarting a run: continue from the last stored sample
+    if backend.nwalkers != nwalkers:
+        raise ValueError(f"{fp} holds {backend.nwalkers} walkers, not {nwalkers}: use --reset or another --output_dir")
+    logger.info(f"Resuming from iteration {backend.iteration} of {fp}")
+    start = backend.get_last_sample()
+    iterations = max(iterations - backend.iteration, 0)
     
 # set up sampler
 logger.info('Setting up sampler')
@@ -678,4 +738,18 @@ ensemble = EnsembleSampler(
                             )
 
 logger.info("Starting MCMC sampling...")
-out = ensemble.run_mcmc(start, iterations, progress=True)  # Run the sampler
+if args.max_runtime_hours is None:
+    out = ensemble.run_mcmc(start, iterations, progress=True)  # Run the sampler
+else:
+    # Stop between two steps when the wall-clock budget is used up, so that the job is not
+    # killed by SLURM in the middle of an HDF5 write. Every step is already stored in the backend.
+    deadline = _t_start + 3600 * args.max_runtime_hours
+    step = 0
+    for _state in ensemble.sample(start, iterations=iterations, progress=False):
+        step += 1
+        if step % 100 == 0:
+            logger.info(f"step {step}/{iterations}, elapsed {(time.time() - _t_start) / 3600:.2f} h")
+        if time.time() > deadline:
+            logger.info(f"Wall-clock budget of {args.max_runtime_hours} h reached after {step} steps")
+            break
+logger.info(f"Done: {backend.iteration} iterations stored in {fp}")
