@@ -57,7 +57,21 @@ except ImportError:  # credentials can also come straight from the environment
 from eryn.ensemble import EnsembleSampler
 from eryn.moves import StretchMove
 from eryn.prior import ProbDistContainer, uniform_dist
-from eryn.backends import HDFBackend
+from eryn.backends import HDFBackend as _ErynHDFBackend
+
+
+class HDFBackend(_ErynHDFBackend):
+    """eryn's HDFBackend with key_order read back as lists.
+
+    eryn stores the key order of each branch as an HDF5 attribute, which h5py returns as an
+    ndarray. On a restart EnsembleSampler compares it with the list-valued key order of the
+    priors (`self.key_order != self.backend.key_order`); comparing a list with an ndarray inside
+    a dict raises "truth value of an array ... is ambiguous". Returning lists makes the check work.
+    """
+
+    @property
+    def key_order(self):
+        return {key: [int(i) for i in np.atleast_1d(value)] for key, value in super().key_order.items()}
 # need to install the Mojito package for reading in parameters and data
 from mojito import MojitoL1File
 from mojito.download import get_source_params
@@ -222,22 +236,39 @@ class EMRIWave_base(ParallelModuleBase):
         # strain = self.waveform_gen(*params, **waveform_kwargs)
 
 
+        chi1, x = params[2], params[5]
+        qK, phiK, Phi_phi0 = params[9], params[10], params[11]
+        # The Mojito data were made with FEW v2 GenerateEMRIWaveform, which maps a retrograde orbit onto a prograde one before generating:
+        # a -> -a, 
+        # x -> -x, 
+        # qK -> pi - qK,
+        # phiK -> phiK + pi, 
+        # Phi_phi0 -> 
+        # Phi_phi0 + pi. 
+
+        # FEW v3 instead keeps x < 0 and applies the spin-flip symmetry internally with the spin axis 
+        # and phase left as given, which is a different parametrisation of the source. 
+        # Apply the v2 mapping here so that v3 receives exactly the prograde configuration v2 generated.
+        if x < 0:
+            chi1, x = -chi1, -x
+            qK, phiK, Phi_phi0 = np.pi - qK, phiK + np.pi, Phi_phi0 + np.pi
+
         generator = self.waveform_gen(
                 dict(
-                    m1=params[0], 
-                    m2=params[1], 
-                    chi1=params[2], 
-                    p=params[3], 
-                    e=params[4], 
-                    x=params[5], 
-                    distance=params[6], 
+                    m1=params[0],
+                    m2=params[1],
+                    chi1=chi1,
+                    p=params[3],
+                    e=params[4],
+                    x=x,
+                    distance=params[6],
                     # params[7] is the ecliptic polar angle qS (the response wrapper is set up with
-                    # is_ecliptic_latitude=False); FEW v3 wants the latitude delta = pi/2 - qS
+                    # is_ecliptic_latitude=False) FEW v3 wants the latitude delta = pi/2 - qS
                     delta=np.pi / 2 - params[7],
                     alpha=params[8],
-                    thetazS=params[9],
-                    phizS=params[10],
-                    Phi_phi=params[11],
+                    thetazS=qK,
+                    phizS=phiK,
+                    Phi_phi=Phi_phi0,
                     Phi_theta=params[12],
                     Phi_r=params[13],),
                 trajectory_kwargs=dict(duration=T*YRSID_SI),  # seconds, replaces T (years)
@@ -400,11 +431,7 @@ def emri_TDI(*params):
 # test
 chans = emri_TDI(*params_mojito)
 
-    
-    
 time_flr_L1 = cp.arange(t_init, chans.shape[1]*delta_t + t_init, dt)[:-1] 
-
-
 
 check_memory()
 
