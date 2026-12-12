@@ -5,6 +5,7 @@ This is also a test for the FEW review.
 
 # The GPU backend has to be selected before importing anything built on
 # gpubackendtools (few, lisatools, fastlisaresponse).
+from email import generator
 import os
 os.environ["GPUBACKENDTOOLS_FORCE_BACKEND"] = "cuda12x"
 
@@ -276,10 +277,10 @@ class EMRIWave_base(ParallelModuleBase):
                 amplitude_kwargs=dict(mode_selector_kwargs=dict(mode_selection_threshold=self.mode_threshold))
             )
         
-        strain = generator.get_polarisations(dt=dt)
+        strain = generator.get_polarisations(dt=dt, )
 
-        # account for the polarization flip in the new version of FEW
-        return -strain
+        # No sign flip: FEW v3 releases that include the amplitude sign inversion (FEW PR #157,
+        return strain
     
 # get t0_orbits as done in Mojito simulation
 orbits = OEMOrbits.from_included(oemorbits)
