@@ -342,7 +342,7 @@ force_backend = 'cuda12x'
 esa = Orbits(filename=orbit_file, 
             use_gpu=use_gpu, 
             force_backend=force_backend, 
-            linear_interp_setup=False,
+            linear_interp_setup=True,
             t0=t0_orbits)
 
 force_backend = "cuda12x" if use_gpu else None
