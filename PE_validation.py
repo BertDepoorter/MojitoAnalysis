@@ -116,6 +116,10 @@ parser.add_argument("--catalog_cache", type=str, default=None,
                     help="Cache directory of the Mojito catalogue (pre-fetch it on the login node)")
 parser.add_argument("--seed", type=int, default=None, help="RNG seed (default: derived from source and chain)")
 parser.add_argument("--reset", action="store_true", help="Delete an existing sampler file and start over")
+parser.add_argument("--template_time_shift", type=float, default=0.0,
+                    help="Delay [s] applied to every template (frequency domain, H -> H exp(-2 pi i f tau)), "
+                         "same convention as the --diagnose time-shift scan. Empirical: -6.5 s for FEW 3.0.0rc0 "
+                         "+ lisatools l2d-dev against the Mojito Light data (cause not yet understood).")
 parser.add_argument("--max_mismatch", type=float, default=1e-3,
                     help="Abort before sampling if the injection template mismatches the data by more than this")
 parser.add_argument("--diagnose", action="store_true",
@@ -468,9 +472,13 @@ f_min = 1e-5 # minimum frequency to consider
 mask = (freqs >= f_min) & (freqs <= f_max)
 freqs_inband = freqs[mask]
 logger.info("Transforming data into frequency domain")
-xyz_residual_windowed_fft = cp.fft.rfft(xyz_residual_windowed, axis=1)[:, mask]
+# Empirical template time shift (see --template_time_shift); 1 when no shift is requested
+template_shift = cp.exp(-2j * np.pi * freqs_inband * args.template_time_shift)[None, :]
+if args.template_time_shift != 0.0:
+    logger.info(f"Templates delayed by {args.template_time_shift:+.3f} s (empirical correction)")
 xyz_data_fft = cp.fft.rfft(data_splined * window, axis=1)[:, mask]
-xyz_template_fft = cp.fft.rfft(chans * window, axis=1)[:, mask]
+xyz_template_fft = cp.fft.rfft(chans * window, axis=1)[:, mask] * template_shift
+xyz_residual_windowed_fft = xyz_data_fft - xyz_template_fft
 
 # Load and process noise model
 logger.info('Loading and initializing covariance matrices')
@@ -625,7 +633,7 @@ def llike(params):
                                     Phi_phi0_val, Phi_theta0_val, Phi_r0_val])  # EMRI waveform across X, Y, Z.
 
     # Compute in frequency domain
-    EMRI_XYZ_fft_prop = cp.fft.rfft(waveform_prop * window, axis=1)[:, mask] 
+    EMRI_XYZ_fft_prop = cp.fft.rfft(waveform_prop * window, axis=1)[:, mask] * template_shift
     
     # Compute (d - h| d- h)
     diff_f_XYZ = xyz_data_fft - EMRI_XYZ_fft_prop
@@ -733,7 +741,7 @@ def offset_scans():
         for delta in np.linspace(-0.3, 0.3, 25):
             p_try = list(params_mojito)
             p_try[idx] = params_mojito[idx] + delta
-            h_fft = cp.fft.rfft(emri_TDI(*p_try) * window, axis=1)[:, mask]
+            h_fft = cp.fft.rfft(emri_TDI(*p_try) * window, axis=1)[:, mask] * template_shift
             mm = 1 - float(match(h_fft, xyz_data_fft, invC))
             best = min(best, (mm, delta))
         logger.info(f"best {name:8s} offset only:     mismatch {best[0]:.3e}  (delta = {best[1]:+.3f} rad)")

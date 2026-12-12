@@ -1,6 +1,7 @@
 #!/bin/bash
 # One eryn chain on one GPU; started by srun from pe_source.sbatch (one task per GPU).
-# Expects REPO SIF MOJITO NWALKERS MAX_RUNTIME_HOURS SOURCE OUT CATALOG_CACHE FEW_DATA in the environment.
+# Expects REPO SIF MOJITO NWALKERS MAX_RUNTIME_HOURS SOURCE OUT CATALOG_CACHE FEW_DATA in the environment;
+# PE_EXTRA_ARGS (optional) is appended to the PE_validation.py arguments.
 set -euo pipefail
 
 # Each task only sees its own GPU, so cp.cuda.Device(0) in the script is that GPU.
@@ -26,4 +27,5 @@ exec apptainer exec --nv \
         --iterations 1000000 \
         --max_runtime_hours "${MAX_RUNTIME_HOURS}" \
         --output_dir "${OUT}" \
-        --catalog_cache "${CATALOG_CACHE}"
+        --catalog_cache "${CATALOG_CACHE}" \
+        ${PE_EXTRA_ARGS:-}

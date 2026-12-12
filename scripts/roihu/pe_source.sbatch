@@ -33,7 +33,8 @@ NWALKERS=${NWALKERS:-100}                         # per GPU / chain
 # HDF5 close). Keep in sync with --time.
 MAX_RUNTIME_HOURS=${MAX_RUNTIME_HOURS:-11.5}
 SOURCE=${SOURCE:-${SLURM_ARRAY_TASK_ID}}
-OUT=${REPO}/sampling_data/source_${SOURCE}
+# RUN_TAG (optional) keeps runs with different settings apart: sampling_data/<RUN_TAG>/source_<i>
+OUT=${REPO}/sampling_data/${RUN_TAG:+${RUN_TAG}/}source_${SOURCE}
 CATALOG_CACHE=${REPO}/sampling_data/.mojito_cache
 # FEW data files (trajectory / amplitude tables), downloaded by submit_pe.sh on the login node.
 # Set explicitly: FEW only accepts a storage dir that exists inside the container.
@@ -60,7 +61,7 @@ echo "container ${SIF}"
 nvidia-smi -L
 
 # ---- run: one task per GPU ---------------------------------------------------------------------
-export REPO SIF MOJITO NWALKERS MAX_RUNTIME_HOURS SOURCE OUT CATALOG_CACHE FEW_DATA
+export REPO SIF MOJITO NWALKERS MAX_RUNTIME_HOURS SOURCE OUT CATALOG_CACHE FEW_DATA PE_EXTRA_ARGS
 srun --cpu-bind=cores \
      --output="${OUT}/logs/chain%t_${SLURM_JOB_ID}.log" \
      "${REPO}/scripts/roihu/run_chain.sh"
