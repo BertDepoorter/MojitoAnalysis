@@ -1,9 +1,9 @@
 #!/bin/bash
 # PE of the Mojito Light EMRI sources on Roihu-GPU, inside the lisatools container.
-#
-# One array task = one source = one full GH200 node: 4 independent eryn chains, one per GPU,
-# each with $NWALKERS walkers and its own HDF5 file:
-#   sampling_data/source_<i>/PE_run_source_<i>_chain<k>.h5      (k = 0..3)
+
+# $NWALKERS walkers and its own HDF5 file:
+#   sampling_data/source_<i>/PE_run_source_<i>_chain0.h5
+# (For 4 chains per source on a full node: --ntasks-per-node=4 and --gres=gpu:gh200:4.)
 # Logs:
 #   sampling_data/logs/<jobid>_<task>.out                         (job)
 #   sampling_data/source_<i>/logs/chain<k>_<jobid>.log           (one per chain)
@@ -17,8 +17,8 @@
 #SBATCH --partition=gpumedium
 #SBATCH --time=12:00:00
 #SBATCH --nodes=1
-#SBATCH --ntasks-per-node=4 --cpus-per-task=72   # 4 x 72 = 288: one Grace CPU per GH200
-#SBATCH --gres=gpu:gh200:4                       # all 4 GPUs of the node
+#SBATCH --ntasks-per-node=1 --cpus-per-task=1   # one CPU for the one GH200
+#SBATCH --gres=gpu:gh200:1                       # one GPU
 #SBATCH --array=0-7
 #SBATCH --output=sampling_data/logs/%A_%a.out
 
