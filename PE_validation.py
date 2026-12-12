@@ -708,15 +708,15 @@ def complex_inner(a_fft, b_fft, cov_inv):
 
 def offset_scans():
     """Noise-weighted mismatch of the injection template after simple corrections."""
-    dd = inner_prod_tdi(xyz_data_fft, xyz_data_fft, invC)
-    hh = inner_prod_tdi(xyz_template_fft, xyz_template_fft, invC)
+    dd = float(inner_prod_tdi(xyz_data_fft, xyz_data_fft, invC))
+    hh = float(inner_prod_tdi(xyz_template_fft, xyz_template_fft, invC))
     norm = np.sqrt(dd * hh)
 
     def shifted(tau):  # template delayed by tau seconds
         return xyz_template_fft * cp.exp(-2j * np.pi * freqs_inband * tau)[None, :]
 
     taus = np.arange(-30.0, 30.0 + 1e-9, 0.25)
-    real_match = np.array([inner_prod_tdi(xyz_data_fft, shifted(t), invC) / norm for t in taus])
+    real_match = np.array([float(inner_prod_tdi(xyz_data_fft, shifted(t), invC)) / norm for t in taus])
     cplx_match = np.array([abs(complex_inner(xyz_data_fft, shifted(t), invC)) / norm for t in taus])
     phase0 = np.angle(complex_inner(xyz_data_fft, xyz_template_fft, invC))
     logger.info(f"as is:                         mismatch {1 - real_match[np.argmin(np.abs(taus))]:.3e}")
@@ -734,7 +734,7 @@ def offset_scans():
             p_try = list(params_mojito)
             p_try[idx] = params_mojito[idx] + delta
             h_fft = cp.fft.rfft(emri_TDI(*p_try) * window, axis=1)[:, mask]
-            mm = 1 - match(h_fft, xyz_data_fft, invC)
+            mm = 1 - float(match(h_fft, xyz_data_fft, invC))
             best = min(best, (mm, delta))
         logger.info(f"best {name:8s} offset only:     mismatch {best[0]:.3e}  (delta = {best[1]:+.3f} rad)")
 
