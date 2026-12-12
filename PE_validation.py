@@ -426,7 +426,10 @@ emri_TDI_list = ResponseWrapper(
 check_memory()
 
 def emri_TDI(*params):
-    return cp.asarray(emri_TDI_list(*params))
+    # The Mojito orbit file is in ICRS, while the sky angles we sample (and give FEW) are ecliptic.
+    # The old fastlisaresponse ("mojito match") converted (lambda, beta) -> (RA, Dec) before the
+    # projections, lisatools.response no longer does so by default, hence convert_to_ra_dec=True.
+    return cp.asarray(emri_TDI_list(*params, convert_to_ra_dec=True))
 
 # test
 chans = emri_TDI(*params_mojito)
