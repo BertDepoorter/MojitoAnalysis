@@ -19,15 +19,23 @@ _t_start = time.time()  # wall-clock budget is measured from process start (incl
 import h5py
 import numpy as np
 import cupy as cp
+
+# eryn still calls np.in1d, which NumPy 2.4 removed. np.in1d(a, b) is np.isin(a, b) on the
+# flattened input, this thin wrapper is used to provide the missing function without changing source code
+if not hasattr(np, "in1d"):
+    def _in1d(ar1, ar2, assume_unique=False, invert=False, **kwargs):
+        return np.isin(np.ravel(ar1), ar2, assume_unique=assume_unique, invert=invert, **kwargs)
+    np.in1d = _in1d
+
 from scipy.signal.windows import tukey
 from scipy.interpolate import CubicSpline
 
-# fastlisaresponse was absorbed into lisatools (l2d-dev) as lisatools.response; the stand-alone
-# package is not installed in the lisatools containers. Fall back to it for older environments.
+# fastlisaresponse was absorbed into lisatools (l2d-dev) as lisatools.response
 try:
     from lisatools.response import ResponseWrapper, TDIConfig
     from lisatools.response import FastLISAResponseParallelModule as ParallelModuleBase
     _BACKEND_PREFIX = "lisatools_"
+# for backward compatibility with the old fastlisaresponse package
 except ImportError:
     from fastlisaresponse import ResponseWrapper
     from fastlisaresponse.tdiconfig import TDIConfig
