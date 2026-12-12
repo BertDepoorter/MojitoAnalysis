@@ -116,6 +116,10 @@ parser.add_argument("--catalog_cache", type=str, default=None,
                     help="Cache directory of the Mojito catalogue (pre-fetch it on the login node)")
 parser.add_argument("--seed", type=int, default=None, help="RNG seed (default: derived from source and chain)")
 parser.add_argument("--reset", action="store_true", help="Delete an existing sampler file and start over")
+parser.add_argument("--max_mismatch", type=float, default=1e-3,
+                    help="Abort before sampling if the injection template mismatches the data by more than this")
+parser.add_argument("--diagnose", action="store_true",
+                    help="Print the data/template agreement per time segment, then stop (no sampling)")
 args = parser.parse_args()
 source_index = args.source
 
@@ -184,7 +188,7 @@ t0_l0 = t0_l1 - 1000*dt
 t_init = t0_l0 - 550
 
 inspiral_kwargs = {}
-amplitude_kwargs = {}
+amplitude_kwargs = dict(mode_selector_kwargs=dict(mode_selection_threshold=0.0))
 sum_kwargs = {}
 
 class EMRIWave_base(ParallelModuleBase):
@@ -657,6 +661,50 @@ logging.info(f"SNR of data:     {SNR_data:.2f}")
 logging.info(f"SNR of template: {SNR_wf:.2f}")
 logging.info(f"SNR of residual: {SNR_residual:.2f}")
 logging.info(f"Mismatch between template and data: {mismatch:.2e}")
+
+
+def segment_agreement(d, h, n_seg=16):
+    """Agreement of data d and template h (3 x N, time domain) in n_seg consecutive segments.
+
+    Per segment, with the analytic signals d_a, h_a (positive frequencies only), summed over X, Y, Z:
+        amp ratio = sqrt(<h,h> / <d,d>)                  (relative amplitude)
+        |match|   = |sum d_a conj(h_a)| / sqrt(<d,d><h,h>)  (agreement after the best constant phase)
+        phase     = arg(sum d_a conj(h_a))               (that phase, rad)
+    Unweighted (no noise model): meant to show the trend in time, not the noise-weighted mismatch.
+    A phase that grows steadily with time means dephasing (trajectory differences); a constant
+    phase or |match| < 1 everywhere points to a phase / polarisation / amplitude convention.
+    """
+    n = d.shape[1]
+
+    def analytic(x):
+        X = cp.fft.fft(x, axis=1)
+        X[:, n // 2 + 1:] = 0
+        X[:, 1:(n + 1) // 2] *= 2
+        return cp.fft.ifft(X, axis=1)
+
+    da, ha = analytic(d), analytic(h)
+    edges = np.linspace(0, n, n_seg + 1).astype(int)
+    logger.info("segment  t_mid[d]   amp ratio   |match|   phase[rad]")
+    for k in range(n_seg):
+        sl = slice(edges[k], edges[k + 1])
+        dd = float(cp.sum(cp.abs(da[:, sl]) ** 2))
+        hh = float(cp.sum(cp.abs(ha[:, sl]) ** 2))
+        dh = complex(cp.sum(da[:, sl] * cp.conj(ha[:, sl])))
+        if dd == 0 or hh == 0:
+            continue
+        t_mid = 0.5 * (edges[k] + edges[k + 1]) * dt / 86400
+        logger.info(f"{k:7d}  {t_mid:8.1f}  {np.sqrt(hh / dd):10.4f}  {abs(dh) / np.sqrt(dd * hh):8.5f}  {np.angle(dh):+10.4f}")
+    del da, ha
+
+
+if args.diagnose:
+    segment_agreement(data_splined * window, chans * window)
+    raise SystemExit("--diagnose: stopping before sampling")
+
+if not mismatch < args.max_mismatch:
+    raise RuntimeError(
+        f"Template at the injected parameters does not reproduce the data (mismatch {mismatch:.2e} > "
+        f"{args.max_mismatch:.0e}). Not starting the sampler; run with --diagnose to see where it differs.")
 
 logging.info("Starting PE run: setting up parameters")
 iterations = args.iterations  # The number of steps to run of each walker
