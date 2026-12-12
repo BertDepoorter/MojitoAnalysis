@@ -35,9 +35,13 @@ MAX_RUNTIME_HOURS=${MAX_RUNTIME_HOURS:-11.5}
 SOURCE=${SOURCE:-${SLURM_ARRAY_TASK_ID}}
 OUT=${REPO}/sampling_data/source_${SOURCE}
 CATALOG_CACHE=${REPO}/sampling_data/.mojito_cache
+# FEW data files (trajectory / amplitude tables), downloaded by submit_pe.sh on the login node.
+# Set explicitly: FEW only accepts a storage dir that exists inside the container.
+FEW_DATA=${FEW_DATA:-/scratch/project_2004833/bdepoorter/data}
 
 mkdir -p "${OUT}/logs"
 [[ -f "${SIF}" ]] || { echo "Container not found: ${SIF}" >&2; exit 1; }
+[[ -d "${FEW_DATA}" ]] || { echo "FEW data dir not found: ${FEW_DATA} (run submit_pe.sh)" >&2; exit 1; }
 
 # ---- environment (passed into the container) -----------------------------------------------------
 export OMP_NUM_THREADS=${SLURM_CPUS_PER_TASK:-1}
@@ -47,13 +51,16 @@ export OMP_PROC_BIND=spread
 # read-only access and can fail.
 export HDF5_USE_FILE_LOCKING=FALSE
 export PYTHONUNBUFFERED=1
+# Environment variables take precedence over any few.ini
+export FEW_FILE_STORAGE_DIR=${FEW_DATA}
+export FEW_FILE_DOWNLOAD_DIR=${FEW_DATA}
 
 echo "source ${SOURCE} on $(hostname), job ${SLURM_JOB_ID}, ${SLURM_NTASKS} chains x ${NWALKERS} walkers"
 echo "container ${SIF}"
 nvidia-smi -L
 
 # ---- run: one task per GPU ---------------------------------------------------------------------
-export REPO SIF MOJITO NWALKERS MAX_RUNTIME_HOURS SOURCE OUT CATALOG_CACHE
+export REPO SIF MOJITO NWALKERS MAX_RUNTIME_HOURS SOURCE OUT CATALOG_CACHE FEW_DATA
 srun --cpu-bind=cores \
      --output="${OUT}/logs/chain%t_${SLURM_JOB_ID}.log" \
      "${REPO}/scripts/roihu/run_chain.sh"
