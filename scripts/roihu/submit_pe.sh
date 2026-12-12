@@ -6,12 +6,11 @@
 #   scripts/roihu/submit_pe.sh 0,2,5-7    # any sbatch --array spec
 #   MAX_RUNTIME_HOURS=0.4 scripts/roihu/submit_pe.sh 0 --time=00:30:00   # short test job
 # Arguments after the array spec are passed on to sbatch.
-#   PREFETCH_ONLY=1 scripts/roihu/submit_pe.sh   # only download catalogue + FEW files, submit nothing
+#   PREFETCH_ONLY=1 scripts/roihu/submit_pe.sh   # only check the catalogue + fetch FEW files, submit nothing
 #
-# Before the jobs start it downloads the EMRI catalogue once (login node: needs network and the
-# LISA_CONSORTIUM_NAME / LISA_CONSORTIUM_KEY credentials from .env), so the 4 x N chains only read the
-# cached copy instead of downloading it concurrently from the compute nodes. It also downloads the FEW
-# data files the waveform model needs into FEW_DATA (default below), for the same reason.
+# Before submitting, it checks that the EMRI catalogue is in the common_data release folder (the jobs read
+# it there, no download) and downloads the FEW data files the waveform model needs into FEW_DATA (default
+# below) on the login node, so the compute nodes need no network.
 set -euo pipefail
 
 REPO=$(cd "$(dirname "$0")/../.." && pwd)
@@ -24,17 +23,13 @@ shift $(( $# > 0 ? 1 : 0 ))
 cd "${REPO}"
 mkdir -p sampling_data/logs sampling_data/.mojito_cache "${FEW_DATA}"
 
-apptainer exec --bind "${REPO}" --bind "${FEW_DATA}" --pwd "${REPO}" "${SIF}" python - <<'PY'
+MOJITO=/scratch/project_2004833/common_data/mojito
+apptainer exec --bind "${MOJITO}:${MOJITO}:ro" --bind "${REPO}" --bind "${FEW_DATA}" --pwd "${REPO}" "${SIF}" python - <<'PY'
 import os
-try:
-    from dotenv import load_dotenv
-    load_dotenv(".env")
-except ImportError:
-    pass
-from mojito.download import download_catalog
-path = download_catalog("emri", cache_dir="sampling_data/.mojito_cache",
-                        username=os.getenv("LISA_CONSORTIUM_NAME"), token=os.getenv("LISA_CONSORTIUM_KEY"))
-print("catalogue cached at", path)
+# The EMRI catalogue is read from the common_data release folder (see PE_validation.py); check it is there.
+catalog = "/scratch/project_2004833/common_data/mojito/brickmarket/mojito_light_v1_0_0/catalogues/emri_cat_mojito_lite_processed_MT.hdf5"
+assert os.path.isfile(catalog), f"catalogue not found: {catalog}"
+print("catalogue found at", catalog)
 
 # Building the model loads (and if needed downloads) its trajectory and amplitude files.
 # CPU backend: the login node has no GPU.

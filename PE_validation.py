@@ -86,6 +86,9 @@ parser.add_argument("--orbit_file", type=str,
                     default=os.path.join(REPO_ROOT, "esa-trailing-orbits-mojito_validation_test_2.h5"))
 parser.add_argument("--data_dir", type=str, default=None, help="Override the EMRI L1 data directory")
 parser.add_argument("--noise_file", type=str, default=None, help="Override the noise L1 file")
+parser.add_argument("--catalog_file", type=str, default=None,
+                    help="Local EMRI catalogue (default: <mojito release>/catalogues/emri_cat_mojito_lite_processed_MT.hdf5); "
+                         "downloaded only if it does not exist")
 parser.add_argument("--catalog_cache", type=str, default=None,
                     help="Cache directory of the Mojito catalogue (pre-fetch it on the login node)")
 parser.add_argument("--seed", type=int, default=None, help="RNG seed (default: derived from source and chain)")
@@ -273,11 +276,24 @@ emri_waveform = EMRIWave_base(use_gpu=use_gpu,
                         )
 check_memory()
 
-# Get source parameters for mbhb brick, source ID 12
-params = get_source_params("emri", source_id=source_index, cache_dir=args.catalog_cache,
-                           username=my_username, token=my_password)
+# Source parameters: read the catalogue next to the data (same release); download it only if it is not there
+catalog_file = args.catalog_file or os.path.join(
+    os.path.dirname(mojito_data), "catalogues", "emri_cat_mojito_lite_processed_MT.hdf5")
+if os.path.isfile(catalog_file):
+    logger.info(f"Reading source parameters from {catalog_file}")
+    params = {}
+    # same layout as mojito.download.get_source_params: one dataset per parameter, indexed by source
+    with h5py.File(catalog_file, "r") as f:
+        for key, dataset in f["Binaries"].items():
+            if source_index >= dataset.size:
+                raise ValueError(f"Source {source_index} not in {catalog_file} ({dataset.size} sources)")
+            params[key] = dataset[source_index]
+else:
+    logger.info(f"{catalog_file} not found: downloading the catalogue")
+    params = get_source_params("emri", source_id=source_index, cache_dir=args.catalog_cache,
+                               username=my_username, token=my_password)
 for key in params.keys():
-    logger.info(f'{key} = %d', params[key])
+    logger.info(f'{key} = %s', params[key])
     
 def icrs_to_ecliptic(ra, dec):
     """Convert ICRS coordinates (ra, dec) to ecliptic coordinates (lambda, beta)."""
