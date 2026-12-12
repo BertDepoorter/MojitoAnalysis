@@ -6,6 +6,7 @@
 #   scripts/roihu/submit_pe.sh 0,2,5-7    # any sbatch --array spec
 #   MAX_RUNTIME_HOURS=0.4 scripts/roihu/submit_pe.sh 0 --time=00:30:00   # short test job
 # Arguments after the array spec are passed on to sbatch.
+#   PREFETCH_ONLY=1 scripts/roihu/submit_pe.sh   # only download catalogue + FEW files, submit nothing
 #
 # Before the jobs start it downloads the EMRI catalogue once (login node: needs network and the
 # LISA_CONSORTIUM_NAME / LISA_CONSORTIUM_KEY credentials from .env), so the 4 x N chains only read the
@@ -31,9 +32,8 @@ try:
 except ImportError:
     pass
 from mojito.download import download_catalog
-# same (swapped) argument order as PE_validation.py
 path = download_catalog("emri", cache_dir="sampling_data/.mojito_cache",
-                        username=os.getenv("LISA_CONSORTIUM_KEY"), token=os.getenv("LISA_CONSORTIUM_NAME"))
+                        username=os.getenv("LISA_CONSORTIUM_NAME"), token=os.getenv("LISA_CONSORTIUM_KEY"))
 print("catalogue cached at", path)
 
 # Building the model loads (and if needed downloads) its trajectory and amplitude files.
@@ -43,4 +43,8 @@ GSFEccentricWaveform(force_backend="cpu")
 print("FEW data files present in", os.environ["FEW_FILE_STORAGE_DIR"])
 PY
 
+if [[ -n "${PREFETCH_ONLY:-}" ]]; then
+    echo "PREFETCH_ONLY set: nothing submitted"
+    exit 0
+fi
 sbatch --array="${ARRAY}" "$@" scripts/roihu/pe_source.sbatch

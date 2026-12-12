@@ -4,8 +4,9 @@
 set -euo pipefail
 
 # Each task only sees its own GPU, so cp.cuda.Device(0) in the script is that GPU.
-export CUDA_VISIBLE_DEVICES=${SLURM_LOCALID}
-CHAIN=${SLURM_PROCID}
+# (defaults of 0 allow running it by hand on an interactive one-GPU node)
+export CUDA_VISIBLE_DEVICES=${SLURM_LOCALID:-0}
+CHAIN=${SLURM_PROCID:-0}
 
 echo "source ${SOURCE} chain ${CHAIN} on $(hostname), GPU ${CUDA_VISIBLE_DEVICES}"
 

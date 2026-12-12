@@ -275,7 +275,7 @@ check_memory()
 
 # Get source parameters for mbhb brick, source ID 12
 params = get_source_params("emri", source_id=source_index, cache_dir=args.catalog_cache,
-                           username=my_password, token=my_username)
+                           username=my_username, token=my_password)
 for key in params.keys():
     logger.info(f'{key} = %d', params[key])
     
