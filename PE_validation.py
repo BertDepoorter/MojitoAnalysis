@@ -666,39 +666,82 @@ logging.info(f"Mismatch between template and data: {mismatch:.2e}")
 def segment_agreement(d, h, n_seg=16):
     """Agreement of data d and template h (3 x N, time domain) in n_seg consecutive segments.
 
-    Per segment, with the analytic signals d_a, h_a (positive frequencies only), summed over X, Y, Z:
-        amp ratio = sqrt(<h,h> / <d,d>)                  (relative amplitude)
-        |match|   = |sum d_a conj(h_a)| / sqrt(<d,d><h,h>)  (agreement after the best constant phase)
-        phase     = arg(sum d_a conj(h_a))               (that phase, rad)
-    Unweighted (no noise model): meant to show the trend in time, not the noise-weighted mismatch.
-    A phase that grows steadily with time means dephasing (trajectory differences); a constant
-    phase or |match| < 1 everywhere points to a phase / polarisation / amplitude convention.
+    Each segment is Tukey-windowed and Fourier transformed on its own (no leakage between segments).
+    With the cross spectrum C(f) = sum_XYZ D(f) conj(H(f)), per segment:
+        amp ratio = sqrt(sum|H|^2 / sum|D|^2)
+        |match|   = |sum C| / sqrt(sum|D|^2 sum|H|^2)      (after the best constant phase)
+        phi0, tau = weighted fit  arg C(f) = phi0 + 2 pi f tau   (weights |C|)
+    Unweighted by the noise: shows the trend in time, not the noise-weighted mismatch.
+    tau constant and phi0 ~ 0  -> time offset;  phi0 constant and tau ~ 0 -> phase / polarisation offset;
+    both drifting with time -> dephasing (trajectory).
     """
     n = d.shape[1]
-
-    def analytic(x):
-        X = cp.fft.fft(x, axis=1)
-        X[:, n // 2 + 1:] = 0
-        X[:, 1:(n + 1) // 2] *= 2
-        return cp.fft.ifft(X, axis=1)
-
-    da, ha = analytic(d), analytic(h)
     edges = np.linspace(0, n, n_seg + 1).astype(int)
-    logger.info("segment  t_mid[d]   amp ratio   |match|   phase[rad]")
+    e_max = max(float(cp.sum(d[:, edges[k]:edges[k + 1]] ** 2)) for k in range(n_seg))
+    logger.info("segment  t_mid[d]  f_mean[mHz]  amp ratio   |match|   phi0[rad]   tau[s]")
     for k in range(n_seg):
-        sl = slice(edges[k], edges[k + 1])
-        dd = float(cp.sum(cp.abs(da[:, sl]) ** 2))
-        hh = float(cp.sum(cp.abs(ha[:, sl]) ** 2))
-        dh = complex(cp.sum(da[:, sl] * cp.conj(ha[:, sl])))
-        if dd == 0 or hh == 0:
+        seg_d, seg_h = d[:, edges[k]:edges[k + 1]], h[:, edges[k]:edges[k + 1]]
+        if float(cp.sum(seg_d ** 2)) < 1e-6 * e_max:
+            logger.info(f"{k:7d}  (no signal in the data: after plunge)")
             continue
+        w = cp.asarray(tukey(seg_d.shape[1], alpha=0.1))
+        D, H = cp.fft.rfft(seg_d * w, axis=1), cp.fft.rfft(seg_h * w, axis=1)
+        f = cp.fft.rfftfreq(seg_d.shape[1], d=dt)
+        C = cp.sum(D * cp.conj(H), axis=0)
+        dd, hh = float(cp.sum(cp.abs(D) ** 2)), float(cp.sum(cp.abs(H) ** 2))
+        wts = cp.abs(C)
+        keep = wts > 1e-3 * float(wts.max())
+        fw, ph, ww = f[keep], cp.angle(C[keep]), wts[keep]
+        # weighted least squares for ph = phi0 + 2 pi f tau
+        A = cp.stack([cp.ones_like(fw), 2 * np.pi * fw], axis=1) * ww[:, None]
+        coef = cp.linalg.lstsq(A, ph * ww, rcond=None)[0]
+        f_mean = float(cp.sum(fw * ww) / cp.sum(ww))
         t_mid = 0.5 * (edges[k] + edges[k + 1]) * dt / 86400
-        logger.info(f"{k:7d}  {t_mid:8.1f}  {np.sqrt(hh / dd):10.4f}  {abs(dh) / np.sqrt(dd * hh):8.5f}  {np.angle(dh):+10.4f}")
-    del da, ha
+        logger.info(f"{k:7d}  {t_mid:8.1f}  {1e3 * f_mean:11.3f}  {np.sqrt(hh / dd):9.4f}  "
+                    f"{abs(complex(cp.sum(C))) / np.sqrt(dd * hh):8.5f}  {float(coef[0]):+9.4f}  {float(coef[1]):+8.3f}")
+
+
+def complex_inner(a_fft, b_fft, cov_inv):
+    """Noise-weighted complex inner product (the real part is inner_prod_tdi)."""
+    return 2 * complex(cp.sum(cp.einsum('fj,fjk,fk->f', cp.conj(a_fft.T), cov_inv, b_fft.T)))
+
+
+def offset_scans():
+    """Noise-weighted mismatch of the injection template after simple corrections."""
+    dd = inner_prod_tdi(xyz_data_fft, xyz_data_fft, invC)
+    hh = inner_prod_tdi(xyz_template_fft, xyz_template_fft, invC)
+    norm = np.sqrt(dd * hh)
+
+    def shifted(tau):  # template delayed by tau seconds
+        return xyz_template_fft * cp.exp(-2j * np.pi * freqs_inband * tau)[None, :]
+
+    taus = np.arange(-30.0, 30.0 + 1e-9, 0.25)
+    real_match = np.array([inner_prod_tdi(xyz_data_fft, shifted(t), invC) / norm for t in taus])
+    cplx_match = np.array([abs(complex_inner(xyz_data_fft, shifted(t), invC)) / norm for t in taus])
+    phase0 = np.angle(complex_inner(xyz_data_fft, xyz_template_fft, invC))
+    logger.info(f"as is:                         mismatch {1 - real_match[np.argmin(np.abs(taus))]:.3e}")
+    logger.info(f"best constant phase only:      mismatch {1 - cplx_match[np.argmin(np.abs(taus))]:.3e}"
+                f"  (phase {phase0:+.4f} rad)")
+    k = np.argmax(real_match)
+    logger.info(f"best time shift only:          mismatch {1 - real_match[k]:.3e}  (tau = {taus[k]:+.2f} s)")
+    k = np.argmax(cplx_match)
+    logger.info(f"best time shift + phase:       mismatch {1 - cplx_match[k]:.3e}  (tau = {taus[k]:+.2f} s)")
+
+    # offsets of the initial phases, with the full waveform + response
+    for name, idx in (("Phi_phi", 11), ("Phi_r", 13)):
+        best = (np.inf, 0.0)
+        for delta in np.linspace(-0.3, 0.3, 25):
+            p_try = list(params_mojito)
+            p_try[idx] = params_mojito[idx] + delta
+            h_fft = cp.fft.rfft(emri_TDI(*p_try) * window, axis=1)[:, mask]
+            mm = 1 - match(h_fft, xyz_data_fft, invC)
+            best = min(best, (mm, delta))
+        logger.info(f"best {name:8s} offset only:     mismatch {best[0]:.3e}  (delta = {best[1]:+.3f} rad)")
 
 
 if args.diagnose:
     segment_agreement(data_splined * window, chans * window)
+    offset_scans()
     raise SystemExit("--diagnose: stopping before sampling")
 
 if not mismatch < args.max_mismatch:
