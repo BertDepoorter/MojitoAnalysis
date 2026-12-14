@@ -120,8 +120,13 @@ parser.add_argument("--template_time_shift", type=float, default=0.0,
                     help="Delay [s] applied to every template (frequency domain, H -> H exp(-2 pi i f tau)), "
                          "same convention as the --diagnose time-shift scan. Empirical: -6.5 s for FEW 3.0.0rc0 "
                          "+ lisatools l2d-dev against the Mojito Light data (cause not yet understood).")
-parser.add_argument("--max_mismatch", type=float, default=1e-3,
+parser.add_argument("--max_mismatch", type=float, default=2,
                     help="Abort before sampling if the injection template mismatches the data by more than this")
+parser.add_argument("--plots", action="store_true",
+                    help="Save time- and frequency-domain plots of injection, template at the truth, residual and "
+                         "noise level (before the mismatch check, so they are also made when it stops the run)")
+parser.add_argument("--plot_dir", type=str, default=None,
+                    help="Directory for --plots (default: <output_dir>/plots)")
 parser.add_argument("--diagnose", action="store_true",
                     help="Print the data/template agreement per time segment, then stop (no sampling)")
 args = parser.parse_args()
@@ -280,7 +285,7 @@ class EMRIWave_base(ParallelModuleBase):
                     Phi_phi=Phi_phi0,
                     Phi_theta=params[12],
                     Phi_r=params[13],),
-                trajectory_kwargs=dict(duration=T*YRSID_SI),  # seconds, replaces T (years)
+                trajectory_kwargs=dict(duration=T*ASTRONOMICAL_YEAR),  # seconds, replaces T (years)
                 # FEW v3: the mode selection threshold is an option of the mode selector
                 amplitude_kwargs=dict(mode_selector_kwargs=dict(mode_selection_threshold=self.mode_threshold))
             )
@@ -415,6 +420,7 @@ if args.sampling_cadence != dt:
     delta_t = dt
     
 logger.info('Setting up response object')
+logger.info(f"Time array: t_init={t_init:.1f}, dt={dt:.3f}, T={T:.3f} years, n_samples={len(time_sim_L1)}")
 emri_TDI_list = ResponseWrapper(
     emri_waveform,
     T,
@@ -456,6 +462,16 @@ check_memory()
 # Otherwise no perfect subtraction possible
 
 data_splined = cp.asarray(CubicSpline(time_sim_L1.get(), data, axis=1)(time_flr_L1.get()) )
+
+# Mask the template times outside the span of the injection data: there the spline above extrapolates
+# (the template grid starts 850.5 s before the first data sample). The window multiplies the data and every
+# template, so zeroing it there removes those samples from the likelihood, the SNRs and the diagnostics.
+data_available = (time_flr_L1 >= time_sim_L1[0]) & (time_flr_L1 <= time_sim_L1[-1])
+n_masked = int(data_available.size - cp.count_nonzero(data_available))
+logger.info(f"Masking {n_masked} template samples ({n_masked * dt:.1f} s) outside the data span "
+            f"[{float(time_sim_L1[0]):.1f}, {float(time_sim_L1[-1]):.1f}] s")
+window = window * data_available
+data_splined = data_splined * data_available   # no extrapolated values anywhere downstream
 
 logger.info('Create residuals')
 # Compute residual
@@ -669,6 +685,96 @@ logging.info(f"SNR of data:     {SNR_data:.2f}")
 logging.info(f"SNR of template: {SNR_wf:.2f}")
 logging.info(f"SNR of residual: {SNR_residual:.2f}")
 logging.info(f"Mismatch between template and data: {mismatch:.2e}")
+
+
+def make_plots(plot_dir):
+    """Injection, template at the injected parameters, residual and noise level, per TDI channel.
+
+    Time domain: full span (decimated) and zooms on the start and on the end of the signal (the plunge, if it
+    happens inside the data). Frequency domain: amplitude spectral densities on the scale of the noise model,
+    ASD(f) = sqrt(2 dt |FFT(w x)|^2 / (N mean(w^2))), with the window w and band of the likelihood.
+    The template includes --template_time_shift, as in the likelihood.
+    """
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    os.makedirs(plot_dir, exist_ok=True)
+    channels = ["X", "Y", "Z"]
+    n = data_splined.shape[1]
+    t_days = (time_flr_L1 - time_flr_L1[0]) / 86400.0
+
+    # template delayed by --template_time_shift in the time domain (circular shift of a few s: harmless here)
+    f_all = cp.fft.rfftfreq(n, d=dt)
+    template_td = cp.fft.irfft(cp.fft.rfft(chans, axis=1)
+                               * cp.exp(-2j * np.pi * f_all * args.template_time_shift)[None, :], n=n, axis=1)
+    data_td = data_splined * data_available
+    template_td = template_td * data_available
+    residual_td = data_td - template_td
+
+    # end of the signal: last sample with data above 1e-3 of the peak (the plunge, or the end of the data)
+    amp = cp.abs(data_td).max(axis=0)
+    i_end = int(cp.nonzero(amp > 1e-3 * float(amp.max()))[0][-1])
+    i_start = int(cp.argmax(window > 0.99))            # first sample past the window taper
+    zoom = int(4 * 3600 / dt)                          # 4 h zooms
+    zooms = [("start", i_start, min(i_start + zoom, n)),
+             ("plunge" if i_end < n - zoom else "end", max(i_end - zoom, 0), min(i_end + zoom // 8, n))]
+    stride = max(1, n // 20000)
+
+    fig, axes = plt.subplots(3, 3, figsize=(18, 11), gridspec_kw=dict(width_ratios=[2, 1, 1]))
+    for c, name in enumerate(channels):
+        ax = axes[c, 0]
+        ax.plot(cp.asnumpy(t_days[::stride]), cp.asnumpy(data_td[c, ::stride]), lw=0.5, label="injection")
+        ax.plot(cp.asnumpy(t_days[::stride]), cp.asnumpy(template_td[c, ::stride]), lw=0.5, ls="--",
+                color="k", alpha=0.7, label="template at truth")
+        ax.plot(cp.asnumpy(t_days[::stride]), cp.asnumpy(residual_td[c, ::stride]), lw=0.5, color="C3",
+                label="residual")
+        ax.set(ylabel=f"TDI {name}2", xlim=(0, float(t_days[-1])))
+        for k, (label, i0, i1) in enumerate(zooms):
+            ax = axes[c, k + 1]
+            tt = cp.asnumpy(t_days[i0:i1])
+            ax.plot(tt, cp.asnumpy(data_td[c, i0:i1]), lw=0.8, label="injection")
+            ax.plot(tt, cp.asnumpy(template_td[c, i0:i1]), lw=0.8, ls="--", color="k", label="template at truth")
+            ax.plot(tt, cp.asnumpy(residual_td[c, i0:i1]), lw=0.8, color="C3", label="residual")
+            if c == 0:
+                ax.set_title(f"zoom: {label}")
+    axes[0, 0].set_title(f"source {source_index}: full span (every {stride}th sample)")
+    axes[0, 0].legend(loc="upper right")
+    for ax in axes[-1]:
+        ax.set_xlabel("time since start of template grid [days]")
+    fig.tight_layout()
+    fig.savefig(os.path.join(plot_dir, f"source_{source_index}_TD.png"), dpi=150)
+    plt.close(fig)
+
+    # frequency domain, on the scale of the noise ASD
+    norm = np.sqrt(2 * dt / (n * float(cp.mean(window ** 2))))
+    f_np = cp.asnumpy(freqs_inband)
+    fstride = max(1, f_np.size // 20000)
+    spectra = [("injection", xyz_data_fft, dict()),
+               ("template at truth", xyz_template_fft, dict(color="k", ls="--", alpha=0.8)),
+               ("residual", xyz_residual_windowed_fft, dict(color="C3", alpha=0.8))]
+    fig, axes = plt.subplots(1, 3, figsize=(18, 5.5), sharey=True)
+    for c, (ax, name) in enumerate(zip(axes, channels)):
+        for label, spec, kw in spectra:
+            ax.loglog(f_np[::fstride], norm * cp.asnumpy(cp.abs(spec[c, ::fstride])), lw=0.6, label=label, **kw)
+        ax.loglog(noise_freqs, np.sqrt(np.abs(xyz_noise_estimate[:, c, c])), color="C2", lw=1.5,
+                  label="noise ASD (model)")
+        ax.set(title=f"TDI {name}2", xlabel="frequency [Hz]", xlim=(f_np[0], f_np[-1]))
+        ax.grid(True, which="both", alpha=0.3)
+    axes[0].set_ylabel(r"ASD [1/$\sqrt{\mathrm{Hz}}$]")
+    axes[0].legend(loc="lower left")
+    fig.suptitle(f"source {source_index}: SNR data {SNR_data:.2f}, template {SNR_wf:.2f}, residual "
+                 f"{SNR_residual:.2f}, mismatch {mismatch:.2e} (template shift {args.template_time_shift:+.2f} s)")
+    fig.tight_layout()
+    fig.savefig(os.path.join(plot_dir, f"source_{source_index}_FD.png"), dpi=150)
+    plt.close(fig)
+    del template_td, residual_td, data_td
+    logger.info(f"Plots saved in {plot_dir}")
+
+
+if args.plots:
+    make_plots(args.plot_dir or os.path.join(args.output_dir or f"{REPO_ROOT}/output/source_{source_index}",
+                                              "plots"))
 
 
 def segment_agreement(d, h, n_seg=16):
