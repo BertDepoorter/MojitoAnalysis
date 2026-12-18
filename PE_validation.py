@@ -5,34 +5,74 @@ This is also a test for the FEW review.
 
 # The GPU backend has to be selected before importing anything built on
 # gpubackendtools (few, lisatools, fastlisaresponse).
+from email import generator
 import os
 os.environ["GPUBACKENDTOOLS_FORCE_BACKEND"] = "cuda12x"
 
 import argparse
 import glob
 import logging
+import time
 import warnings
+
+_t_start = time.time()  # wall-clock budget is measured from process start (includes setup)
 
 import h5py
 import numpy as np
 import cupy as cp
+
+# eryn still calls np.in1d, which NumPy 2.4 removed. np.in1d(a, b) is np.isin(a, b) on the
+# flattened input, this thin wrapper is used to provide the missing function without changing source code
+if not hasattr(np, "in1d"):
+    def _in1d(ar1, ar2, assume_unique=False, invert=False, **kwargs):
+        return np.isin(np.ravel(ar1), ar2, assume_unique=assume_unique, invert=invert, **kwargs)
+    np.in1d = _in1d
+
 from scipy.signal.windows import tukey
 from scipy.interpolate import CubicSpline
 
-from fastlisaresponse import ResponseWrapper
-from fastlisaresponse.tdiconfig import TDIConfig
-from fastlisaresponse.utils.parallelbase import ParallelModuleBase
-from few.waveform import GenerateEMRIWaveform
+# fastlisaresponse was absorbed into lisatools (l2d-dev) as lisatools.response
+try:
+    from lisatools.response import ResponseWrapper, TDIConfig
+    from lisatools.response import FastLISAResponseParallelModule as ParallelModuleBase
+    _BACKEND_PREFIX = "lisatools_"
+# for backward compatibility with the old fastlisaresponse package
+except ImportError:
+    from fastlisaresponse import ResponseWrapper
+    from fastlisaresponse.tdiconfig import TDIConfig
+    from fastlisaresponse.utils.parallelbase import ParallelModuleBase
+    _BACKEND_PREFIX = "fastlisaresponse_"
+from few.waveform import GSFEccentricWaveform
+
 from lisatools.detector import Orbits
 from lisaconstants import ASTRONOMICAL_YEAR
 from lisaorbits import OEMOrbits
-from dotenv import load_dotenv
+
+try:
+    from dotenv import load_dotenv
+except ImportError:  # credentials can also come straight from the environment
+    def load_dotenv(*_args, **_kwargs):
+        return False
 
 # Import features from eryn
 from eryn.ensemble import EnsembleSampler
 from eryn.moves import StretchMove
 from eryn.prior import ProbDistContainer, uniform_dist
-from eryn.backends import HDFBackend
+from eryn.backends import HDFBackend as _ErynHDFBackend
+
+
+class HDFBackend(_ErynHDFBackend):
+    """eryn's HDFBackend with key_order read back as lists.
+
+    eryn stores the key order of each branch as an HDF5 attribute, which h5py returns as an
+    ndarray. On a restart EnsembleSampler compares it with the list-valued key order of the
+    priors (`self.key_order != self.backend.key_order`); comparing a list with an ndarray inside
+    a dict raises "truth value of an array ... is ambiguous". Returning lists makes the check work.
+    """
+
+    @property
+    def key_order(self):
+        return {key: [int(i) for i in np.atleast_1d(value)] for key, value in super().key_order.items()}
 # need to install the Mojito package for reading in parameters and data
 from mojito import MojitoL1File
 from mojito.download import get_source_params
@@ -45,8 +85,10 @@ warnings.filterwarnings("ignore")
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
-# Load variables from the .env file
-load_dotenv()
+REPO_ROOT = os.path.dirname(os.path.abspath(__file__))
+
+# Load variables from the .env file (repo root, independent of the working directory)
+load_dotenv(os.path.join(REPO_ROOT, ".env"))
 my_password = os.getenv("LISA_CONSORTIUM_KEY")
 my_username = os.getenv("LISA_CONSORTIUM_NAME")
 
@@ -55,26 +97,70 @@ parser = argparse.ArgumentParser()
 parser.add_argument("--source", type=int, help = "WHich source to sample", default=0)
 parser.add_argument("--cluster", type=str, help = "Which cluster are you using", default='vsc')
 parser.add_argument("--sampling_cadence", type=float, help = "which sampling cadence to use for sampling", default=2.5)
+parser.add_argument("--chain", type=int, default=0,
+                    help="Index of this independent chain (one per GPU); sets output file name and seed")
+parser.add_argument("--nwalkers", type=int, default=40, help="Number of walkers of this chain")
+parser.add_argument("--iterations", type=int, default=20000, help="Maximum number of sampler steps")
+parser.add_argument("--max_runtime_hours", type=float, default=None,
+                    help="Stop sampling cleanly once this wall-clock time (since process start) is exceeded")
+parser.add_argument("--output_dir", type=str, default=None,
+                    help="Directory for the sampler HDF5 file (default: <repo>/output/source_<i>)")
+parser.add_argument("--orbit_file", type=str,
+                    default=os.path.join(REPO_ROOT, "esa-trailing-orbits-mojito_validation_test_2.h5"))
+parser.add_argument("--data_dir", type=str, default=None, help="Override the EMRI L1 data directory")
+parser.add_argument("--noise_file", type=str, default=None, help="Override the noise L1 file")
+parser.add_argument("--catalog_file", type=str, default=None,
+                    help="Local EMRI catalogue (default: <mojito release>/catalogues/emri_cat_mojito_lite_processed_MT.hdf5); "
+                         "downloaded only if it does not exist")
+parser.add_argument("--catalog_cache", type=str, default=None,
+                    help="Cache directory of the Mojito catalogue (pre-fetch it on the login node)")
+parser.add_argument("--seed", type=int, default=None, help="RNG seed (default: derived from source and chain)")
+parser.add_argument("--reset", action="store_true", help="Delete an existing sampler file and start over")
+parser.add_argument("--template_time_shift", type=float, default=0.0,
+                    help="Delay [s] applied to every template (frequency domain, H -> H exp(-2 pi i f tau)), "
+                         "same convention as the --diagnose time-shift scan. Empirical: -6.5 s for FEW 3.0.0rc0 "
+                         "+ lisatools l2d-dev against the Mojito Light data (cause not yet understood).")
+parser.add_argument("--max_mismatch", type=float, default=2,
+                    help="Abort before sampling if the injection template mismatches the data by more than this")
+parser.add_argument("--plots", action="store_true",
+                    help="Save time- and frequency-domain plots of injection, template at the truth, residual and "
+                         "noise level (before the mismatch check, so they are also made when it stops the run)")
+parser.add_argument("--plot_dir", type=str, default=None,
+                    help="Directory for --plots (default: <output_dir>/plots)")
+parser.add_argument("--diagnose", action="store_true",
+                    help="Print the data/template agreement per time segment, then stop (no sampling)")
 args = parser.parse_args()
 source_index = args.source
 
+seed = args.seed if args.seed is not None else 1000 * source_index + args.chain
+np.random.seed(seed)
+
 import few
 import lisatools
-import fastlisaresponse
 import gpubackendtools
 logger.info(f''' Package versions:
 few:              {few.__version__}
 lisatools:        {lisatools.__version__}
-fastlisaresponse: {fastlisaresponse.__version__}
 gpubackendtools:  {gpubackendtools.__version__}
 ''')
+logger.info(f"source={source_index} chain={args.chain} nwalkers={args.nwalkers} seed={seed} "
+            f"CUDA_VISIBLE_DEVICES={os.environ.get('CUDA_VISIBLE_DEVICES')}")
 
 # fetch correct dataset
 # change this to dataset location
 if args.cluster == 'vsc':
-    scratch = '/scratch/leuven/367/vsc36785/MojitoLight/SIM_data/brickmarket/mojito_light_v1_0_0/data/EMRI/L1_0p4Hz'
+    mojito_data = '/scratch/leuven/367/vsc36785/MojitoLight/SIM_data/brickmarket/mojito_light_v1_0_0/data'
+    scratch = f'{mojito_data}/EMRI/L1_0p4Hz'
 elif args.cluster == 'puhti':
-    scratch = '/scratch/project_2004833/common_data/mojito/brickmarket/mojito_v1_0_0/data/EMRI/L1_0p4Hz'
+    mojito_data = '/scratch/project_2004833/common_data/mojito/brickmarket/mojito_v1_0_0/data'
+    scratch = f'{mojito_data}/EMRI/L1_0p4Hz'
+elif args.cluster == 'roihu':
+    mojito_data = '/scratch/project_2004833/common_data/mojito/brickmarket/mojito_light_v1_0_0/data'
+    scratch = f'{mojito_data}/EMRI/L1_0p4Hz'
+else:
+    raise ValueError(f"Unknown cluster {args.cluster!r}")
+if args.data_dir is not None:
+    scratch = args.data_dir
 
 # Use * as a wildcard for the parts that change
 pattern = os.path.join(scratch, f'EMRI_731d_2.5s_L1_source{source_index}_*.h5')
@@ -82,12 +168,13 @@ files = glob.glob(pattern)
 output = f'{os.getcwd()}/output'
 if files:
     # If multiple versions, sort on stimestamps
-    L1_file_path = sorted(files)[-1] 
+    L1_file_path = sorted(files)[-1]
     print(f"Selected: {L1_file_path}")
 else:
-    print("No file found for that source index.")
- 
-with MojitoL1File(L1_file_path) as f:
+    raise FileNotFoundError(f"No file found for source {source_index}: {pattern}")
+
+# The Mojito data are opened read-only (also enforced by the read-only bind mount on Roihu).
+with MojitoL1File(L1_file_path, mode="r") as f:
     tdi_time_sampling = f.tdis.time_sampling
     tdi_dt = tdi_time_sampling.dt
     
@@ -109,26 +196,9 @@ t0_l1 = tdi_time_sampling.t0
 t0_l0 = t0_l1 - 1000*dt
 t_init = t0_l0 - 550
 
-# waveform
-# Set up correct arguments
-sum_kwargs = {
-    "pad_output": True,
-}
-
-inspiral_kwargs = {
-    "DENSE_STEPPING": 0,  # sparsely sampled trajectory
-    "max_init_len": int(1e8),  
-}
-
-amplitude_kwargs = {
-    # "max_init_len": int(1e8),  # all of the trajectories will be well under len = 1000
-    # "use_gpu": True,
-    # "file_dir":"/data/leuven/367/vsc36785/LISA/FastEMRIWaveforms/data"
-}
-
-waveform_kwargs = {
-    'mode_selection_threshold': 0.0
-}
+inspiral_kwargs = {}
+amplitude_kwargs = dict(mode_selector_kwargs=dict(mode_selection_threshold=0.0))
+sum_kwargs = {}
 
 class EMRIWave_base(ParallelModuleBase):
     def __init__(self, force_backend=None, 
@@ -152,31 +222,77 @@ class EMRIWave_base(ParallelModuleBase):
         
         # Initialize waveform generator
 
-        self.waveform_gen = GenerateEMRIWaveform(
-                "FastKerrEccentricEquatorialFlux",
-                return_list=False,    # returns hp - i*hx as a complex cupy array
-                inspiral_kwargs=inspiral_kwargs,
-                sum_kwargs=sum_kwargs,
-                amplitude_kwargs=amplitude_kwargs,
-                frame="detector"
-            )
+        self.waveform_gen = GSFEccentricWaveform()
+        
+            # GenerateEMRIWaveform(
+            #     "FastKerrEccentricEquatorialFlux",
+            #     return_list=False,    # returns hp - i*hx as a complex cupy array
+            #     inspiral_kwargs=inspiral_kwargs,
+            #     sum_kwargs=sum_kwargs,
+            #     amplitude_kwargs=amplitude_kwargs,
+            #     frame="detector"
+            # )
         self.t_init = t_init
         self.t0_orbits = t0_orbits
     
     @classmethod
     def supported_backends(cls):
-        return ["fastlisaresponse_" + _tmp for _tmp in cls.GPU_RECOMMENDED()]
+        return [_BACKEND_PREFIX + _tmp for _tmp in cls.GPU_RECOMMENDED()]
 
     def __call__(self, *params, T=2, dt=5):
         '''
         Call FEW waveform model and return the strain as h_+ - ih_x
         '''
-        # define correct time grid for waveform generation.
-        waveform_kwargs['T'] = T
-        waveform_kwargs['dt'] = dt
-        waveform_kwargs['mode_selection_threshold'] = self.mode_threshold
-        strain = self.waveform_gen(*params, **waveform_kwargs)
+        # # define correct time grid for waveform generation.
+        # waveform_kwargs['T'] = T
+        # waveform_kwargs['dt'] = dt
+        # waveform_kwargs['mode_selection_threshold'] = self.mode_threshold
+        # strain = self.waveform_gen(*params, **waveform_kwargs)
 
+
+        chi1, x = params[2], params[5]
+        qK, phiK, Phi_phi0 = params[9], params[10], params[11]
+        # The Mojito data were made with FEW v2 GenerateEMRIWaveform, which maps a retrograde orbit onto a prograde one before generating:
+        # a -> -a, 
+        # x -> -x, 
+        # qK -> pi - qK,
+        # phiK -> phiK + pi, 
+        # Phi_phi0 -> 
+        # Phi_phi0 + pi. 
+
+        # FEW v3 instead keeps x < 0 and applies the spin-flip symmetry internally with the spin axis 
+        # and phase left as given, which is a different parametrisation of the source. 
+        # Apply the v2 mapping here so that v3 receives exactly the prograde configuration v2 generated.
+        if x < 0:
+            chi1, x = -chi1, -x
+            qK, phiK, Phi_phi0 = np.pi - qK, phiK + np.pi, Phi_phi0 + np.pi
+
+        generator = self.waveform_gen(
+                dict(
+                    m1=params[0],
+                    m2=params[1],
+                    chi1=chi1,
+                    p=params[3],
+                    e=params[4],
+                    x=x,
+                    distance=params[6],
+                    # params[7] is the ecliptic polar angle qS (the response wrapper is set up with
+                    # is_ecliptic_latitude=False) FEW v3 wants the latitude delta = pi/2 - qS
+                    delta=np.pi / 2 - params[7],
+                    alpha=params[8],
+                    thetazS=qK,
+                    phizS=phiK,
+                    Phi_phi=Phi_phi0,
+                    Phi_theta=params[12],
+                    Phi_r=params[13],),
+                trajectory_kwargs=dict(duration=T*ASTRONOMICAL_YEAR),  # seconds, replaces T (years)
+                # FEW v3: the mode selection threshold is an option of the mode selector
+                amplitude_kwargs=dict(mode_selector_kwargs=dict(mode_selection_threshold=self.mode_threshold))
+            )
+        
+        strain = generator.get_polarisations(dt=dt, )
+
+        # No sign flip: FEW v3 releases that include the amplitude sign inversion (FEW PR #157,
         return strain
     
 # get t0_orbits as done in Mojito simulation
@@ -213,10 +329,24 @@ emri_waveform = EMRIWave_base(use_gpu=use_gpu,
                         )
 check_memory()
 
-# Get source parameters for mbhb brick, source ID 12
-params = get_source_params("emri", source_id=source_index, username=my_password, token=my_username)
+# Source parameters: read the catalogue next to the data (same release); download it only if it is not there
+catalog_file = args.catalog_file or os.path.join(
+    os.path.dirname(mojito_data), "catalogues", "emri_cat_mojito_lite_processed_MT.hdf5")
+if os.path.isfile(catalog_file):
+    logger.info(f"Reading source parameters from {catalog_file}")
+    params = {}
+    # same layout as mojito.download.get_source_params: one dataset per parameter, indexed by source
+    with h5py.File(catalog_file, "r") as f:
+        for key, dataset in f["Binaries"].items():
+            if source_index >= dataset.size:
+                raise ValueError(f"Source {source_index} not in {catalog_file} ({dataset.size} sources)")
+            params[key] = dataset[source_index]
+else:
+    logger.info(f"{catalog_file} not found: downloading the catalogue")
+    params = get_source_params("emri", source_id=source_index, cache_dir=args.catalog_cache,
+                               username=my_username, token=my_password)
 for key in params.keys():
-    logger.info(f'{key} = %d', params[key])
+    logger.info(f'{key} = %s', params[key])
     
 def icrs_to_ecliptic(ra, dec):
     """Convert ICRS coordinates (ra, dec) to ecliptic coordinates (lambda, beta)."""
@@ -259,14 +389,13 @@ params_mojito = [
 
 # response
 logger.info('Setting up orbits object')
-home_folder = '/data/leuven/367/vsc36785/LISA/Mojito_analysis'
-# LISA/Mojito_analysis/esa-trailing-orbits-mojito_validation_test_2.h5
-orbit_file= f'{home_folder}/esa-trailing-orbits-mojito_validation_test_2.h5'
+home_folder = REPO_ROOT
+orbit_file = args.orbit_file
 force_backend = 'cuda12x'
 esa = Orbits(filename=orbit_file, 
             use_gpu=use_gpu, 
             force_backend=force_backend, 
-            linear_interp_setup=False,
+            linear_interp_setup=True,
             t0=t0_orbits)
 
 force_backend = "cuda12x" if use_gpu else None
@@ -291,6 +420,7 @@ if args.sampling_cadence != dt:
     delta_t = dt
     
 logger.info('Setting up response object')
+logger.info(f"Time array: t_init={t_init:.1f}, dt={dt:.3f}, T={T:.3f} years, n_samples={len(time_sim_L1)}")
 emri_TDI_list = ResponseWrapper(
     emri_waveform,
     T,
@@ -311,16 +441,15 @@ emri_TDI_list = ResponseWrapper(
 check_memory()
 
 def emri_TDI(*params):
-    return cp.asarray(emri_TDI_list(*params))
+    # The Mojito orbit file is in ICRS, while the sky angles we sample (and give FEW) are ecliptic.
+    # The old fastlisaresponse ("mojito match") converted (lambda, beta) -> (RA, Dec) before the
+    # projections, lisatools.response no longer does so by default, hence convert_to_ra_dec=True.
+    return cp.asarray(emri_TDI_list(*params, convert_to_ra_dec=True))
 
 # test
 chans = emri_TDI(*params_mojito)
 
-    
-    
 time_flr_L1 = cp.arange(t_init, chans.shape[1]*delta_t + t_init, dt)[:-1] 
-
-
 
 check_memory()
 
@@ -333,6 +462,16 @@ check_memory()
 # Otherwise no perfect subtraction possible
 
 data_splined = cp.asarray(CubicSpline(time_sim_L1.get(), data, axis=1)(time_flr_L1.get()) )
+
+# Mask the template times outside the span of the injection data: there the spline above extrapolates
+# (the template grid starts 850.5 s before the first data sample). The window multiplies the data and every
+# template, so zeroing it there removes those samples from the likelihood, the SNRs and the diagnostics.
+data_available = (time_flr_L1 >= time_sim_L1[0]) & (time_flr_L1 <= time_sim_L1[-1])
+n_masked = int(data_available.size - cp.count_nonzero(data_available))
+logger.info(f"Masking {n_masked} template samples ({n_masked * dt:.1f} s) outside the data span "
+            f"[{float(time_sim_L1[0]):.1f}, {float(time_sim_L1[-1]):.1f}] s")
+window = window * data_available
+data_splined = data_splined * data_available   # no extrapolated values anywhere downstream
 
 logger.info('Create residuals')
 # Compute residual
@@ -349,9 +488,13 @@ f_min = 1e-5 # minimum frequency to consider
 mask = (freqs >= f_min) & (freqs <= f_max)
 freqs_inband = freqs[mask]
 logger.info("Transforming data into frequency domain")
-xyz_residual_windowed_fft = cp.fft.rfft(xyz_residual_windowed, axis=1)[:, mask]
+# Empirical template time shift (see --template_time_shift); 1 when no shift is requested
+template_shift = cp.exp(-2j * np.pi * freqs_inband * args.template_time_shift)[None, :]
+if args.template_time_shift != 0.0:
+    logger.info(f"Templates delayed by {args.template_time_shift:+.3f} s (empirical correction)")
 xyz_data_fft = cp.fft.rfft(data_splined * window, axis=1)[:, mask]
-xyz_template_fft = cp.fft.rfft(chans * window, axis=1)[:, mask]
+xyz_template_fft = cp.fft.rfft(chans * window, axis=1)[:, mask] * template_shift
+xyz_residual_windowed_fft = xyz_data_fft - xyz_template_fft
 
 # Load and process noise model
 logger.info('Loading and initializing covariance matrices')
@@ -359,6 +502,15 @@ if args.cluster == 'vsc':
     noise_file = '/scratch/leuven/367/vsc36785/MojitoLight/SIM_data/brickmarket/mojito_light_v1_0_0/data/NOISE/L1/NOISE_731d_2.5s_L1_source0_0_20251206T220508924302Z.h5'
 elif args.cluster == 'puhti': 
     noise_file = f"/scratch/project_2004833/common_data/mojito/brickmarket/mojito_v1_0_0/data/INSTRUMENT/L1_0p4Hz/NOISE_731d_2.5s_L1_source0_0_20251206T220508924302Z.h5"
+elif args.cluster == 'roihu':
+    # the noise brick sits next to the EMRI brick; its subfolder name differs between releases
+    noise_candidates = sorted(glob.glob(f"{mojito_data}/*/*/NOISE_731d_2.5s_L1_source0_*.h5"))
+    if not noise_candidates:
+        raise FileNotFoundError(f"No NOISE_731d_2.5s_L1_source0_*.h5 under {mojito_data}/*/*/")
+    noise_file = noise_candidates[-1]
+if args.noise_file is not None:
+    noise_file = args.noise_file
+logger.info(f"Noise file: {noise_file}")
 
 with h5py.File(noise_file, "r") as f:
     xyz_noise_estimate = np.mean(f['noise_estimates/XYZ'][:], axis=0) / CENTRAL_FREQ**2
@@ -497,7 +649,7 @@ def llike(params):
                                     Phi_phi0_val, Phi_theta0_val, Phi_r0_val])  # EMRI waveform across X, Y, Z.
 
     # Compute in frequency domain
-    EMRI_XYZ_fft_prop = cp.fft.rfft(waveform_prop * window, axis=1)[:, mask] 
+    EMRI_XYZ_fft_prop = cp.fft.rfft(waveform_prop * window, axis=1)[:, mask] * template_shift
     
     # Compute (d - h| d- h)
     diff_f_XYZ = xyz_data_fft - EMRI_XYZ_fft_prop
@@ -534,13 +686,190 @@ logging.info(f"SNR of template: {SNR_wf:.2f}")
 logging.info(f"SNR of residual: {SNR_residual:.2f}")
 logging.info(f"Mismatch between template and data: {mismatch:.2e}")
 
+
+def make_plots(plot_dir):
+    """Injection, template at the injected parameters, residual and noise level, per TDI channel.
+
+    Time domain: full span (decimated) and zooms on the start and on the end of the signal (the plunge, if it
+    happens inside the data). Frequency domain: amplitude spectral densities on the scale of the noise model,
+    ASD(f) = sqrt(2 dt |FFT(w x)|^2 / (N mean(w^2))), with the window w and band of the likelihood.
+    The template includes --template_time_shift, as in the likelihood.
+    """
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    os.makedirs(plot_dir, exist_ok=True)
+    channels = ["X", "Y", "Z"]
+    n = data_splined.shape[1]
+    t_days = (time_flr_L1 - time_flr_L1[0]) / 86400.0
+
+    # template delayed by --template_time_shift in the time domain (circular shift of a few s: harmless here)
+    f_all = cp.fft.rfftfreq(n, d=dt)
+    template_td = cp.fft.irfft(cp.fft.rfft(chans, axis=1)
+                               * cp.exp(-2j * np.pi * f_all * args.template_time_shift)[None, :], n=n, axis=1)
+    data_td = data_splined * data_available
+    template_td = template_td * data_available
+    residual_td = data_td - template_td
+
+    # end of the signal: last sample with data above 1e-3 of the peak (the plunge, or the end of the data)
+    amp = cp.abs(data_td).max(axis=0)
+    i_end = int(cp.nonzero(amp > 1e-3 * float(amp.max()))[0][-1])
+    i_start = int(cp.argmax(window > 0.99))            # first sample past the window taper
+    zoom = int(4 * 3600 / dt)                          # 4 h zooms
+    zooms = [("start", i_start, min(i_start + zoom, n)),
+             ("plunge" if i_end < n - zoom else "end", max(i_end - zoom, 0), min(i_end + zoom // 8, n))]
+    stride = max(1, n // 20000)
+
+    fig, axes = plt.subplots(3, 3, figsize=(18, 11), gridspec_kw=dict(width_ratios=[2, 1, 1]))
+    for c, name in enumerate(channels):
+        ax = axes[c, 0]
+        ax.plot(cp.asnumpy(t_days[::stride]), cp.asnumpy(data_td[c, ::stride]), lw=0.5, label="injection")
+        ax.plot(cp.asnumpy(t_days[::stride]), cp.asnumpy(template_td[c, ::stride]), lw=0.5, ls="--",
+                color="k", alpha=0.7, label="template at truth")
+        ax.plot(cp.asnumpy(t_days[::stride]), cp.asnumpy(residual_td[c, ::stride]), lw=0.5, color="C3",
+                label="residual")
+        ax.set(ylabel=f"TDI {name}2", xlim=(0, float(t_days[-1])))
+        for k, (label, i0, i1) in enumerate(zooms):
+            ax = axes[c, k + 1]
+            tt = cp.asnumpy(t_days[i0:i1])
+            ax.plot(tt, cp.asnumpy(data_td[c, i0:i1]), lw=0.8, label="injection")
+            ax.plot(tt, cp.asnumpy(template_td[c, i0:i1]), lw=0.8, ls="--", color="k", label="template at truth")
+            ax.plot(tt, cp.asnumpy(residual_td[c, i0:i1]), lw=0.8, color="C3", label="residual")
+            if c == 0:
+                ax.set_title(f"zoom: {label}")
+    axes[0, 0].set_title(f"source {source_index}: full span (every {stride}th sample)")
+    axes[0, 0].legend(loc="upper right")
+    for ax in axes[-1]:
+        ax.set_xlabel("time since start of template grid [days]")
+    fig.tight_layout()
+    fig.savefig(os.path.join(plot_dir, f"source_{source_index}_TD.png"), dpi=150)
+    plt.close(fig)
+
+    # frequency domain, on the scale of the noise ASD
+    norm = np.sqrt(2 * dt / (n * float(cp.mean(window ** 2))))
+    f_np = cp.asnumpy(freqs_inband)
+    fstride = max(1, f_np.size // 20000)
+    spectra = [("injection", xyz_data_fft, dict()),
+               ("template at truth", xyz_template_fft, dict(color="k", ls="--", alpha=0.8)),
+               ("residual", xyz_residual_windowed_fft, dict(color="C3", alpha=0.8))]
+    fig, axes = plt.subplots(1, 3, figsize=(18, 5.5), sharey=True)
+    for c, (ax, name) in enumerate(zip(axes, channels)):
+        for label, spec, kw in spectra:
+            ax.loglog(f_np[::fstride], norm * cp.asnumpy(cp.abs(spec[c, ::fstride])), lw=0.6, label=label, **kw)
+        ax.loglog(noise_freqs, np.sqrt(np.abs(xyz_noise_estimate[:, c, c])), color="C2", lw=1.5,
+                  label="noise ASD (model)")
+        ax.set(title=f"TDI {name}2", xlabel="frequency [Hz]", xlim=(f_np[0], f_np[-1]))
+        ax.grid(True, which="both", alpha=0.3)
+    axes[0].set_ylabel(r"ASD [1/$\sqrt{\mathrm{Hz}}$]")
+    axes[0].legend(loc="lower left")
+    fig.suptitle(f"source {source_index}: SNR data {SNR_data:.2f}, template {SNR_wf:.2f}, residual "
+                 f"{SNR_residual:.2f}, mismatch {mismatch:.2e} (template shift {args.template_time_shift:+.2f} s)")
+    fig.tight_layout()
+    fig.savefig(os.path.join(plot_dir, f"source_{source_index}_FD.png"), dpi=150)
+    plt.close(fig)
+    del template_td, residual_td, data_td
+    logger.info(f"Plots saved in {plot_dir}")
+
+
+if args.plots:
+    make_plots(args.plot_dir or os.path.join(args.output_dir or f"{REPO_ROOT}/output/source_{source_index}",
+                                              "plots"))
+
+
+def segment_agreement(d, h, n_seg=16):
+    """Agreement of data d and template h (3 x N, time domain) in n_seg consecutive segments.
+
+    Each segment is Tukey-windowed and Fourier transformed on its own (no leakage between segments).
+    With the cross spectrum C(f) = sum_XYZ D(f) conj(H(f)), per segment:
+        amp ratio = sqrt(sum|H|^2 / sum|D|^2)
+        |match|   = |sum C| / sqrt(sum|D|^2 sum|H|^2)      (after the best constant phase)
+        phi0, tau = weighted fit  arg C(f) = phi0 + 2 pi f tau   (weights |C|)
+    Unweighted by the noise: shows the trend in time, not the noise-weighted mismatch.
+    tau constant and phi0 ~ 0  -> time offset;  phi0 constant and tau ~ 0 -> phase / polarisation offset;
+    both drifting with time -> dephasing (trajectory).
+    """
+    n = d.shape[1]
+    edges = np.linspace(0, n, n_seg + 1).astype(int)
+    e_max = max(float(cp.sum(d[:, edges[k]:edges[k + 1]] ** 2)) for k in range(n_seg))
+    logger.info("segment  t_mid[d]  f_mean[mHz]  amp ratio   |match|   phi0[rad]   tau[s]")
+    for k in range(n_seg):
+        seg_d, seg_h = d[:, edges[k]:edges[k + 1]], h[:, edges[k]:edges[k + 1]]
+        if float(cp.sum(seg_d ** 2)) < 1e-6 * e_max:
+            logger.info(f"{k:7d}  (no signal in the data: after plunge)")
+            continue
+        w = cp.asarray(tukey(seg_d.shape[1], alpha=0.1))
+        D, H = cp.fft.rfft(seg_d * w, axis=1), cp.fft.rfft(seg_h * w, axis=1)
+        f = cp.fft.rfftfreq(seg_d.shape[1], d=dt)
+        C = cp.sum(D * cp.conj(H), axis=0)
+        dd, hh = float(cp.sum(cp.abs(D) ** 2)), float(cp.sum(cp.abs(H) ** 2))
+        wts = cp.abs(C)
+        keep = wts > 1e-3 * float(wts.max())
+        fw, ph, ww = f[keep], cp.angle(C[keep]), wts[keep]
+        # weighted least squares for ph = phi0 + 2 pi f tau
+        A = cp.stack([cp.ones_like(fw), 2 * np.pi * fw], axis=1) * ww[:, None]
+        coef = cp.linalg.lstsq(A, ph * ww, rcond=None)[0]
+        f_mean = float(cp.sum(fw * ww) / cp.sum(ww))
+        t_mid = 0.5 * (edges[k] + edges[k + 1]) * dt / 86400
+        logger.info(f"{k:7d}  {t_mid:8.1f}  {1e3 * f_mean:11.3f}  {np.sqrt(hh / dd):9.4f}  "
+                    f"{abs(complex(cp.sum(C))) / np.sqrt(dd * hh):8.5f}  {float(coef[0]):+9.4f}  {float(coef[1]):+8.3f}")
+
+
+def complex_inner(a_fft, b_fft, cov_inv):
+    """Noise-weighted complex inner product (the real part is inner_prod_tdi)."""
+    return 2 * complex(cp.sum(cp.einsum('fj,fjk,fk->f', cp.conj(a_fft.T), cov_inv, b_fft.T)))
+
+
+def offset_scans():
+    """Noise-weighted mismatch of the injection template after simple corrections."""
+    dd = float(inner_prod_tdi(xyz_data_fft, xyz_data_fft, invC))
+    hh = float(inner_prod_tdi(xyz_template_fft, xyz_template_fft, invC))
+    norm = np.sqrt(dd * hh)
+
+    def shifted(tau):  # template delayed by tau seconds
+        return xyz_template_fft * cp.exp(-2j * np.pi * freqs_inband * tau)[None, :]
+
+    taus = np.arange(-30.0, 30.0 + 1e-9, 0.25)
+    real_match = np.array([float(inner_prod_tdi(xyz_data_fft, shifted(t), invC)) / norm for t in taus])
+    cplx_match = np.array([abs(complex_inner(xyz_data_fft, shifted(t), invC)) / norm for t in taus])
+    phase0 = np.angle(complex_inner(xyz_data_fft, xyz_template_fft, invC))
+    logger.info(f"as is:                         mismatch {1 - real_match[np.argmin(np.abs(taus))]:.3e}")
+    logger.info(f"best constant phase only:      mismatch {1 - cplx_match[np.argmin(np.abs(taus))]:.3e}"
+                f"  (phase {phase0:+.4f} rad)")
+    k = np.argmax(real_match)
+    logger.info(f"best time shift only:          mismatch {1 - real_match[k]:.3e}  (tau = {taus[k]:+.2f} s)")
+    k = np.argmax(cplx_match)
+    logger.info(f"best time shift + phase:       mismatch {1 - cplx_match[k]:.3e}  (tau = {taus[k]:+.2f} s)")
+
+    # offsets of the initial phases, with the full waveform + response
+    for name, idx in (("Phi_phi", 11), ("Phi_r", 13)):
+        best = (np.inf, 0.0)
+        for delta in np.linspace(-0.3, 0.3, 25):
+            p_try = list(params_mojito)
+            p_try[idx] = params_mojito[idx] + delta
+            h_fft = cp.fft.rfft(emri_TDI(*p_try) * window, axis=1)[:, mask] * template_shift
+            mm = 1 - float(match(h_fft, xyz_data_fft, invC))
+            best = min(best, (mm, delta))
+        logger.info(f"best {name:8s} offset only:     mismatch {best[0]:.3e}  (delta = {best[1]:+.3f} rad)")
+
+
+if args.diagnose:
+    segment_agreement(data_splined * window, chans * window)
+    offset_scans()
+    raise SystemExit("--diagnose: stopping before sampling")
+
+if not mismatch < args.max_mismatch:
+    raise RuntimeError(
+        f"Template at the injected parameters does not reproduce the data (mismatch {mismatch:.2e} > "
+        f"{args.max_mismatch:.0e}). Not starting the sampler; run with --diagnose to see where it differs.")
+
 logging.info("Starting PE run: setting up parameters")
-iterations = 20000  # The number of steps to run of each walker
+iterations = args.iterations  # The number of steps to run of each walker
 burnin = 0 # I always set burnin when I analyse my samples
 d = 0.1
-nwalkers = 40
+nwalkers = args.nwalkers
 ntemps = 1        
-Reset_Backend = False
+Reset_Backend = args.reset
 tempering_kwargs=dict(ntemps=ntemps)  # Sampler requires the number of temperatures as a dictionary
 
 logger.info(f"PE run settings: ")
@@ -638,20 +967,22 @@ del xyz_residual_windowed_fft
 del xyz_template_fft
     
 logger.info("Setting up backend  and sampler...")
-data_dir = f'{home_folder}/output/source_{source_index}' 
-fp = f"{data_dir}/PE_run_source_{source_index}.h5"
+data_dir = args.output_dir or f'{home_folder}/output/source_{source_index}'
+os.makedirs(data_dir, exist_ok=True)
+# one file per chain, so that the chains running on the different GPUs never share a file
+fp = f"{data_dir}/PE_run_source_{source_index}_chain{args.chain}.h5"
 
 logger.info(f"Backend set up at {fp}")
-print(home_folder)
-if Reset_Backend:
-    if os.path.exists(fp):
-        os.remove(fp) # Manually get rid of backend
-    backend = HDFBackend(fp) # Set up new backend
-    
-else:
-    # if restarting run, fetch last samples as starting points
-    backend = HDFBackend(fp)
-    start = backend.get_last_sample() # Start from last sample
+if Reset_Backend and os.path.exists(fp):
+    os.remove(fp) # Manually get rid of backend
+backend = HDFBackend(fp)
+if backend.initialized and backend.iteration > 0:
+    # restarting a run: continue from the last stored sample
+    if backend.nwalkers != nwalkers:
+        raise ValueError(f"{fp} holds {backend.nwalkers} walkers, not {nwalkers}: use --reset or another --output_dir")
+    logger.info(f"Resuming from iteration {backend.iteration} of {fp}")
+    start = backend.get_last_sample()
+    iterations = max(iterations - backend.iteration, 0)
     
 # set up sampler
 logger.info('Setting up sampler')
@@ -667,4 +998,18 @@ ensemble = EnsembleSampler(
                             )
 
 logger.info("Starting MCMC sampling...")
-out = ensemble.run_mcmc(start, iterations, progress=True)  # Run the sampler
+if args.max_runtime_hours is None:
+    out = ensemble.run_mcmc(start, iterations, progress=True)  # Run the sampler
+else:
+    # Stop between two steps when the wall-clock budget is used up, so that the job is not
+    # killed by SLURM in the middle of an HDF5 write. Every step is already stored in the backend.
+    deadline = _t_start + 3600 * args.max_runtime_hours
+    step = 0
+    for _state in ensemble.sample(start, iterations=iterations, progress=False):
+        step += 1
+        if step % 100 == 0:
+            logger.info(f"step {step}/{iterations}, elapsed {(time.time() - _t_start) / 3600:.2f} h")
+        if time.time() > deadline:
+            logger.info(f"Wall-clock budget of {args.max_runtime_hours} h reached after {step} steps")
+            break
+logger.info(f"Done: {backend.iteration} iterations stored in {fp}")

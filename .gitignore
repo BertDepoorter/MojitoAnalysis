@@ -26,3 +26,7 @@ core.*
 
 # OS cruft
 .DS_Store
+
+# Sampler output of the cluster runs
+sampling_data/*
+!sampling_data/.gitkeep
